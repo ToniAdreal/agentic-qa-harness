@@ -1,0 +1,57 @@
+{
+  "suites": [
+    {
+      "title": "checkout.spec.ts",
+      "specs": [
+        {
+          "id": "checkout-flow",
+          "title": "checkout, capture, refund",
+          "file": "e2e/checkout.spec.ts",
+          "line": 10,
+          "tests": [
+            {
+              "results": [
+                {
+                  "status": "passed",
+                  "duration": 1200
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "steady-redirect",
+          "title": "unauthenticated redirect",
+          "file": "e2e/checkout.spec.ts",
+          "line": 11,
+          "tests": [
+            {
+              "results": [
+                {
+                  "status": "passed",
+                  "duration": 1200
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "broken-refund",
+          "title": "refund button",
+          "file": "e2e/checkout.spec.ts",
+          "line": 12,
+          "tests": [
+            {
+              "results": [
+                {
+                  "status": "failed",
+                  "duration": 1200
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

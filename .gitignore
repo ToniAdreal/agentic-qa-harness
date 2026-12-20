@@ -1,0 +1,8 @@
+node_modules/
+dist/
+runs/
+reports/
+.sut-data/
+sut/
+test-results/
+playwright-report/
