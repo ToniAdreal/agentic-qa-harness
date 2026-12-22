@@ -9,6 +9,7 @@ The system under test is [nextjs-checkout-demo](https://github.com/ToniAdreal/ne
 - **Playwright e2e suite** (`e2e/checkout.spec.ts`) — six specs covering the demo's critical flows: unauthenticated `/orders` redirect to `/login`, registration + add-to-cart with cart total, checkout → simulated PSP capture → refund from the orders page, wrong-password rejection, unauthenticated checkout guidance, and template case generation against the live page. Each test registers a fresh user; the suite runs serially with retries disabled so outcomes stay raw for flake detection.
 - **AI-assisted case generation** (`src/generate.ts`) — from a page snapshot (accessible elements: role + name, DOM summary and accessibility-tree inputs), the harness generates candidate supplementary cases. The default mode is a **deterministic template generator**: same snapshot in, byte-identical candidates out, so CI never depends on an online model. An optional LLM mode takes an injected generator adapter; whatever it proposes must still pass snapshot validation (target element must exist on the page, assertions required, duplicate ids rejected) before it can enter a suite. Generated output is never auto-accepted.
 - **Flake detection** (`src/flake.ts`, `src/report.ts`) — repeated runs are aggregated per test: a test that both passed and failed is flaky with `flakeRate = fails / (passes + fails)`; a test that failed every run is a stable failure (real breakage), never a flake. Flaky tests above the threshold (strictly greater, default 10%) are quarantined in the report; tests with too few observations are `insufficient-data` and are never quarantined. The CI gate fails on stable failures only.
+- **Quarantine lifecycle governance** (`src/quarantine.ts`) — quarantines are ledger entries with a reason, an owner, an expiry date, and the flake-rate snapshot that justified them. Expired quarantines fail the CI gate by name (a configurable grace period downgrades expiry to a warning first), a budget caps how many tests may be isolated at once, and a quarantined test that passes N runs in a row is proposed for release — a human confirms, and the release is written back to the ledger as history.
 - **Playwright JSON ingestion** (`src/playwrightJson.ts`) — parses the Playwright JSON reporter format (nested suites, retry results, timeout mapping) into the flat results the flake analyzer consumes.
 
 ## Architecture
@@ -51,6 +52,49 @@ The e2e webServer hook (`scripts/start-sut.mjs`) starts the demo itself: it uses
 
 An example report generated from the labeled example input in `examples/flake-input/` lives at [`examples/flake-report.example.md`](examples/flake-report.example.md) (regenerate with `npm run demo`). It shows one quarantined flake (33.3%), one stable failure, one stable pass, and one insufficient-data case.
 
+## Quarantine governance
+
+Detection alone lets quarantines rot: a test isolated in March is still isolated in December and nobody owns the fix. `src/quarantine.ts` governs the list `analyzeRuns` produces:
+
+- **Ledger** — `addQuarantine` records test id, reason, owner, start, expiry (explicit or `ttlDays`), and the flake-rate snapshot. One active entry per test; the ledger serializes to JSON (`serializeQuarantineLedger` / `parseQuarantineLedger`, which fails closed on malformed documents) so it can live in the repo or a CI artifact.
+- **Expiry gate** — `evaluateQuarantineGovernance` returns `pass` / `warn` / `fail`. At `expiresAt` an entry is expired: with `graceDays: 0` (default) that fails the gate immediately and names the entry and owner; with a grace period it warns until `expiresAt + graceDays`, then fails. Entries expiring within `expiringSoonDays` (default 7) warn early. `quarantineGateExitCode` maps fail → 1 for CI.
+- **Budget** — `budgetLimit` caps simultaneously active quarantines; exceeding it fails or warns per `budgetMode`.
+- **Fix verification** — given recent runs, an active-quarantined test with `verificationStreak` (default 3) trailing consecutive passes (skips ignored, a failure breaks the streak) is proposed for release. The proposal changes nothing by itself: `confirmRelease` records who confirmed and when, the entry stays in the ledger as released history, and the gate recovers.
+- **Reports** — pass the governance report to `renderFlakeReportMarkdown` / `renderFlakeReportJson` to add a Quarantine governance section (verdict, active / expiring-soon / in-grace / expired counts, release proposals, named reasons).
+
+Worked example — one flaky test from quarantine to release:
+
+```ts
+import {
+  addQuarantine, confirmRelease, createQuarantineLedger,
+  evaluateQuarantineGovernance,
+} from "./src/quarantine.js";
+
+// analyzeRuns flagged checkout-flaky at flakeRate 1/3 (> 0.1 threshold).
+let ledger = addQuarantine(createQuarantineLedger(), {
+  testId: "checkout-flaky",
+  reason: "intermittent PSP callback timeout",
+  owner: "qa-oncall",
+  quarantinedAt: "2026-12-01T00:00:00.000Z",
+  ttlDays: 14,                       // expires 2026-12-15
+  flakeRateSnapshot: 1 / 3,
+});
+
+// Dec 5, after the callback race fix: three green runs in a row.
+// -> verdict "pass", releaseProposals: [{ testId: "checkout-flaky", streak: 3, ... }]
+evaluateQuarantineGovernance(ledger, { now: "2026-12-05T00:00:00.000Z", runs: recentRuns });
+
+// The owner confirms; the entry becomes released history, not a deletion.
+ledger = confirmRelease(ledger, "checkout-flaky", {
+  releasedBy: "qa-oncall",
+  releasedAt: "2026-12-05T09:00:00.000Z",
+  note: "callback race fixed, verified green x3",
+});
+
+// Had nobody acted, evaluating on 2026-12-15 (expiry, no grace) would
+// return verdict "fail" naming checkout-flaky and qa-oncall.
+```
+
 ## Case generation
 
 Template mode turns each accessible element into one candidate:
@@ -70,10 +114,11 @@ LLM mode is an adapter seam, not a bundled model client: pass `generateCases(sna
 - **Generated cases are candidates, not tests.** Accepted candidates still need a human (or a further harness step) to turn steps/assertions into Playwright code; the harness deliberately stops at validated, reviewable candidates.
 - **The SUT is a demo.** Single-process Next.js app with a JSON file store and a mock PSP. Flake numbers here measure this suite against this demo on one machine; they are not a claim about any production system.
 - **Flake math is intentionally simple.** Rate + transition count over the runs you give it; no statistical confidence modeling. `minRuns` guards against judging from a single observation, nothing more.
+- **The quarantine ledger is a document, not a CI feature.** It governs the quarantine list and the gate verdict; it does not skip tests by itself and is not a CI platform's native quarantine. Storing and committing the JSON ledger is the caller's job.
 - **Serial e2e execution.** The demo's store is single-process, so the suite runs with one worker; parallel-shard aggregation is out of scope.
 
 ## Tests
 
-`npm test` runs the unit suite — 29 tests across flake math (including the strict-threshold boundary), generation determinism and validation rejections, Playwright JSON parsing, report rendering, and CLI file outputs. `npm run test:e2e` runs the six Playwright specs against the demo. The mutation check for this repo: reversing the quarantine comparison (`>` → `<`) turns 4 quarantine tests red.
+`npm test` runs the unit suite — 44 tests across flake math (including the strict-threshold boundary), quarantine lifecycle governance (expiry/grace boundaries, budget modes, fix-verification streaks, ledger round-trip), generation determinism and validation rejections, Playwright JSON parsing, report rendering, and CLI file outputs. `npm run test:e2e` runs the six Playwright specs against the demo. Mutation checks for this repo: reversing the quarantine comparison (`>` → `<`) turns 4 quarantine tests red; removing the expiry check in `evaluateQuarantineGovernance` turns 4 governance tests red.
 
-Local verification on 2026-12-20 (Node v24.22.1, Chromium headless shell): unit suite 29/29, `tsc --noEmit` clean, e2e suite 6/6, and a 3-run flake session (`npm run flake -- --runs 3`) reporting 6 stable-pass, 0 quarantined, gate exit 0.
+Local verification on 2026-12-20 (Node v24.22.1, Chromium headless shell): e2e suite 6/6 and a 3-run flake session (`npm run flake -- --runs 3`) reporting 6 stable-pass, 0 quarantined, gate exit 0. Unit suite 44/44 and `tsc --noEmit` clean as of 2026-12-22.

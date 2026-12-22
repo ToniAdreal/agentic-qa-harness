@@ -25,3 +25,19 @@ export {
 export { parsePlaywrightJsonReport } from "./playwrightJson.js";
 export { renderFlakeReportJson, renderFlakeReportMarkdown, type ReportMeta } from "./report.js";
 export { snapshotFromAriaTree, type AriaNode } from "./snapshot.js";
+export {
+  addQuarantine,
+  confirmRelease,
+  createQuarantineLedger,
+  evaluateQuarantineGovernance,
+  parseQuarantineLedger,
+  quarantineGateExitCode,
+  serializeQuarantineLedger,
+  type AddQuarantineInput,
+  type GovernanceOptions,
+  type GovernanceReport,
+  type QuarantineEntry,
+  type QuarantineLedger,
+  type QuarantineStatus,
+  type ReleaseProposal,
+} from "./quarantine.js";

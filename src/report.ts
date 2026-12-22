@@ -1,4 +1,5 @@
 import type { FlakeAnalysis, TestFlakeStats } from "./flake.js";
+import type { GovernanceReport } from "./quarantine.js";
 
 export interface ReportMeta {
   suite: string;
@@ -20,7 +21,11 @@ function row(t: TestFlakeStats): string {
 const TABLE_HEADER =
   "| testId | title | runs | passes | fails | flake rate | transitions | verdict | quarantined |\n| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |";
 
-export function renderFlakeReportMarkdown(analysis: FlakeAnalysis, meta: ReportMeta): string {
+export function renderFlakeReportMarkdown(
+  analysis: FlakeAnalysis,
+  meta: ReportMeta,
+  governance?: GovernanceReport,
+): string {
   const s = analysis.summary;
   const sorted = [...analysis.tests].sort(
     (a, b) => b.flakeRate - a.flakeRate || b.transitions - a.transitions || a.testId.localeCompare(b.testId),
@@ -51,6 +56,24 @@ export function renderFlakeReportMarkdown(analysis: FlakeAnalysis, meta: ReportM
     lines.push(TABLE_HEADER, ...analysis.stableFailures.map(row));
   }
   lines.push("", "## Per-test results", "", TABLE_HEADER, ...sorted.map(row), "");
+  if (governance) {
+    lines.push("", "## Quarantine governance", "");
+    lines.push(
+      `- Verdict: ${governance.verdict} (evaluated ${governance.evaluatedAt})`,
+      `- Active quarantines: ${governance.active.length}` +
+        (governance.budget.limit !== null
+          ? ` (budget ${governance.budget.limit}${governance.budget.exceeded ? ", exceeded" : ""})`
+          : ""),
+      `- Expiring soon: ${governance.expiringSoon.length} · in grace: ${governance.inGrace.length} · expired: ${governance.expired.length}`,
+      `- Release proposals: ${governance.releaseProposals.length}`,
+    );
+    if (governance.reasons.length === 0) {
+      lines.push("", "No governance findings. Every quarantine has an owner and time left.");
+    } else {
+      lines.push("", ...governance.reasons.map((r) => `- ${escapeCell(r)}`));
+    }
+    lines.push("");
+  }
   lines.push(
     "Flake rate = fails / (passes + fails) for tests that both passed and failed, else 0.",
     "Quarantine applies when flake rate is strictly greater than the threshold.",
@@ -59,7 +82,11 @@ export function renderFlakeReportMarkdown(analysis: FlakeAnalysis, meta: ReportM
   return lines.join("\n");
 }
 
-export function renderFlakeReportJson(analysis: FlakeAnalysis, meta: ReportMeta): string {
+export function renderFlakeReportJson(
+  analysis: FlakeAnalysis,
+  meta: ReportMeta,
+  governance?: GovernanceReport,
+): string {
   return `${JSON.stringify(
     {
       suite: meta.suite,
@@ -71,6 +98,21 @@ export function renderFlakeReportJson(analysis: FlakeAnalysis, meta: ReportMeta)
       quarantined: analysis.quarantined.map((t) => t.testId),
       stableFailures: analysis.stableFailures.map((t) => t.testId),
       tests: analysis.tests,
+      ...(governance
+        ? {
+            quarantineGovernance: {
+              verdict: governance.verdict,
+              evaluatedAt: governance.evaluatedAt,
+              active: governance.active.map((e) => e.testId),
+              expiringSoon: governance.expiringSoon.map((e) => e.testId),
+              inGrace: governance.inGrace.map((e) => e.testId),
+              expired: governance.expired.map((e) => e.testId),
+              releaseProposals: governance.releaseProposals,
+              budget: governance.budget,
+              reasons: governance.reasons,
+            },
+          }
+        : {}),
     },
     null,
     2,
