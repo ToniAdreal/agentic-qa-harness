@@ -5,6 +5,7 @@ import { analyzeRuns, gateExitCode } from "./flake.js";
 import { generateCases, type PageSnapshot } from "./generate.js";
 import { parsePlaywrightJsonReport } from "./playwrightJson.js";
 import { renderFlakeReportJson, renderFlakeReportMarkdown } from "./report.js";
+import { aggregateShardReports, historicalDurations, planShards, type ShardTestInput } from "./shard.js";
 
 function flagValue(argv: string[], name: string): string | undefined {
   const index = argv.indexOf(name);
@@ -60,6 +61,63 @@ export async function runGenerateCli(argv: string[]): Promise<{ exitCode: number
   return { exitCode: 0, accepted: result.accepted.length, rejected: result.rejected.length };
 }
 
+
+async function readPlaywrightDir(dir: string) {
+  const files = (await readdir(dir)).filter((f) => f.endsWith(".json")).sort();
+  if (files.length === 0) throw new Error(`no .json reports in ${dir}`);
+  const runs = [];
+  for (const file of files) {
+    runs.push(parsePlaywrightJsonReport(JSON.parse(await readFile(join(dir, file), "utf8")) as unknown));
+  }
+  return runs;
+}
+
+async function writeJsonOut(outPath: string, value: unknown): Promise<void> {
+  const outDir = outPath.includes("/") ? outPath.slice(0, outPath.lastIndexOf("/")) : ".";
+  await mkdir(outDir, { recursive: true });
+  await writeFile(outPath, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+/** shard --shards <n> (--tests <tests.json> | --history-dir <dir>) [--out plan.json] */
+export async function runShardCli(argv: string[]): Promise<{ exitCode: number; outPath: string; imbalanceMs: number }> {
+  const shardsRaw = flagValue(argv, "--shards");
+  const shardCount = shardsRaw === undefined ? NaN : Number(shardsRaw);
+  if (!Number.isInteger(shardCount) || shardCount < 1) {
+    throw new Error("shard requires --shards <positive integer>");
+  }
+  const testsPath = flagValue(argv, "--tests");
+  const historyDir = flagValue(argv, "--history-dir");
+  let tests: ShardTestInput[];
+  if (testsPath) {
+    tests = JSON.parse(await readFile(testsPath, "utf8")) as ShardTestInput[];
+  } else if (historyDir) {
+    tests = historicalDurations(await readPlaywrightDir(historyDir));
+  } else {
+    throw new Error("shard requires --tests <tests.json> or --history-dir <dir of Playwright JSON reports>");
+  }
+  const plan = planShards(tests, shardCount);
+  const outPath = flagValue(argv, "--out") ?? "reports/shard-plan.json";
+  await writeJsonOut(outPath, plan);
+  return { exitCode: 0, outPath, imbalanceMs: plan.imbalanceMs };
+}
+
+/** merge --shards-dir <dir of per-shard Playwright JSON> [--out merged.json] [--no-gate] */
+export async function runMergeCli(
+  argv: string[],
+): Promise<{ exitCode: number; outPath: string; verdict: string; conflicts: string[] }> {
+  const shardsDir = flagValue(argv, "--shards-dir") ?? flagValue(argv, "--merge");
+  if (!shardsDir) throw new Error("merge requires --shards-dir <dir of per-shard Playwright JSON reports>");
+  const merged = aggregateShardReports(await readPlaywrightDir(shardsDir));
+  const outPath = flagValue(argv, "--out") ?? "reports/merged-shards.json";
+  await writeJsonOut(outPath, merged);
+  return {
+    exitCode: argv.includes("--no-gate") ? 0 : merged.verdict === "fail" ? 1 : 0,
+    outPath,
+    verdict: merged.verdict,
+    conflicts: merged.conflicts.map((c) => c.testId),
+  };
+}
+
 export async function main(argv: string[]): Promise<number> {
   const [command, ...rest] = argv;
   if (command === "flake") {
@@ -74,7 +132,18 @@ export async function main(argv: string[]): Promise<number> {
     console.log(`candidates accepted: ${result.accepted}, rejected: ${result.rejected}`);
     return result.exitCode;
   }
-  console.error("usage: cli.js <flake|generate> [options]");
+  if (command === "shard") {
+    const result = await runShardCli(rest);
+    console.log(`shard plan: ${result.outPath} (imbalance ${result.imbalanceMs}ms)`);
+    return result.exitCode;
+  }
+  if (command === "merge") {
+    const result = await runMergeCli(rest);
+    console.log(`merged shard report: ${result.outPath} verdict=${result.verdict}`);
+    console.log(`conflicts: ${result.conflicts.length ? result.conflicts.join(", ") : "(none)"}`);
+    return result.exitCode;
+  }
+  console.error("usage: cli.js <flake|generate|shard|merge> [options]");
   return 2;
 }
 

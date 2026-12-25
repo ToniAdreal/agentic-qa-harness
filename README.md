@@ -10,6 +10,7 @@ The system under test is [nextjs-checkout-demo](https://github.com/ToniAdreal/ne
 - **AI-assisted case generation** (`src/generate.ts`) — from a page snapshot (accessible elements: role + name, DOM summary and accessibility-tree inputs), the harness generates candidate supplementary cases. The default mode is a **deterministic template generator**: same snapshot in, byte-identical candidates out, so CI never depends on an online model. An optional LLM mode takes an injected generator adapter; whatever it proposes must still pass snapshot validation (target element must exist on the page, assertions required, duplicate ids rejected) before it can enter a suite. Generated output is never auto-accepted.
 - **Flake detection** (`src/flake.ts`, `src/report.ts`) — repeated runs are aggregated per test: a test that both passed and failed is flaky with `flakeRate = fails / (passes + fails)`; a test that failed every run is a stable failure (real breakage), never a flake. Flaky tests above the threshold (strictly greater, default 10%) are quarantined in the report; tests with too few observations are `insufficient-data` and are never quarantined. The CI gate fails on stable failures only.
 - **Quarantine lifecycle governance** (`src/quarantine.ts`) — quarantines are ledger entries with a reason, an owner, an expiry date, and the flake-rate snapshot that justified them. Expired quarantines fail the CI gate by name (a configurable grace period downgrades expiry to a warning first), a budget caps how many tests may be isolated at once, and a quarantined test that passes N runs in a row is proposed for release — a human confirms, and the release is written back to the ledger as history.
+- **Parallel shard planning + aggregation** (`src/shard.ts`) — `planShards` assigns tests to N CI shards greedily by historical mean duration (unknown tests estimated at the known mean, or spread evenly by count with no history), deterministically; `aggregateShardReports` merges per-shard Playwright JSON reports into one verdict, naming cross-shard duplicate conflicts and flagging pass-in-one-shard/fail-in-another tests as flakes that do not fail the merged verdict alone, while stable failures do.
 - **Playwright JSON ingestion** (`src/playwrightJson.ts`) — parses the Playwright JSON reporter format (nested suites, retry results, timeout mapping) into the flat results the flake analyzer consumes.
 
 ## Architecture
@@ -95,6 +96,21 @@ ledger = confirmRelease(ledger, "checkout-flaky", {
 // return verdict "fail" naming checkout-flaky and qa-oncall.
 ```
 
+
+## Shard planning and aggregation
+
+CI time is set by the slowest shard, so splitting by test count leaves one shard running long after the others finish. `planShards` splits by historical duration instead: longest test first, each test to the currently lightest shard. Tests with no history are estimated at the mean of the known durations and named in `estimatedTestIds`; with no history at all, tests spread evenly by count. The plan is deterministic — input order does not change it.
+
+Worked example (pinned by `test/shard.test.ts`): durations a=900, b=800, c=700, d=e=f=100ms over 3 shards plan to exactly 900ms per shard (`imbalanceMs: 0`), where a contiguous count-even split would leave one shard at 1700ms.
+
+```bash
+node dist/cli.js shard --shards 4 --history-dir runs/ --out reports/shard-plan.json
+# or: shard --shards 4 --tests tests.json   # [{testId, durationMs?}, ...]
+node dist/cli.js merge --shards-dir shard-reports/ --out reports/merged-shards.json
+```
+
+`merge` reads one Playwright JSON report per shard and writes the merged verdict: totals, per-shard summaries, named `conflicts` (same testId in more than one shard — the plan should have placed it once), `flakyTestIds` (passed in one shard, failed in another; reported, not verdict-failing, same semantics as the flake gate), and `stableFailureTestIds` (failed, never passed; these fail the verdict and the CLI exit code unless `--no-gate`). A duplicate testId inside a single shard is a hard error.
+
 ## Case generation
 
 Template mode turns each accessible element into one candidate:
@@ -115,10 +131,10 @@ LLM mode is an adapter seam, not a bundled model client: pass `generateCases(sna
 - **The SUT is a demo.** Single-process Next.js app with a JSON file store and a mock PSP. Flake numbers here measure this suite against this demo on one machine; they are not a claim about any production system.
 - **Flake math is intentionally simple.** Rate + transition count over the runs you give it; no statistical confidence modeling. `minRuns` guards against judging from a single observation, nothing more.
 - **The quarantine ledger is a document, not a CI feature.** It governs the quarantine list and the gate verdict; it does not skip tests by itself and is not a CI platform's native quarantine. Storing and committing the JSON ledger is the caller's job.
-- **Serial e2e execution.** The demo's store is single-process, so the suite runs with one worker; parallel-shard aggregation is out of scope.
+- **Serial e2e execution.** The demo's store is single-process, so the suite itself runs with one worker. Shard support is the planning and aggregation layer only: it balances a plan from historical durations and merges per-shard reports, but it does not execute shards in parallel — scheduling workers is the CI system's job.
 
 ## Tests
 
-`npm test` runs the unit suite — 44 tests across flake math (including the strict-threshold boundary), quarantine lifecycle governance (expiry/grace boundaries, budget modes, fix-verification streaks, ledger round-trip), generation determinism and validation rejections, Playwright JSON parsing, report rendering, and CLI file outputs. `npm run test:e2e` runs the six Playwright specs against the demo. Mutation checks for this repo: reversing the quarantine comparison (`>` → `<`) turns 4 quarantine tests red; removing the expiry check in `evaluateQuarantineGovernance` turns 4 governance tests red.
+`npm test` runs the unit suite — 59 tests across shard planning/aggregation (duration balance, unknown-duration estimation, cross-shard conflicts and flake flagging), flake math (including the strict-threshold boundary), quarantine lifecycle governance (expiry/grace boundaries, budget modes, fix-verification streaks, ledger round-trip), generation determinism and validation rejections, Playwright JSON parsing, report rendering, and CLI file outputs. `npm run test:e2e` runs the six Playwright specs against the demo. Mutation checks for this repo: reversing the quarantine comparison (`>` → `<`) turns 4 quarantine tests red; removing the expiry check in `evaluateQuarantineGovernance` turns 4 governance tests red.
 
-Local verification on 2026-12-20 (Node v24.22.1, Chromium headless shell): e2e suite 6/6 and a 3-run flake session (`npm run flake -- --runs 3`) reporting 6 stable-pass, 0 quarantined, gate exit 0. Unit suite 44/44 and `tsc --noEmit` clean as of 2026-12-22.
+Local verification on 2026-12-20 (Node v24.22.1, Chromium headless shell): e2e suite 6/6 and a 3-run flake session (`npm run flake -- --runs 3`) reporting 6 stable-pass, 0 quarantined, gate exit 0. Unit suite 44/44 and `tsc --noEmit` clean as of 2026-12-22; 59/59 with shard planning/aggregation as of 2026-12-25 (mutation check: count-even assignment in place of duration balancing turns 4 shard tests red).

@@ -41,3 +41,14 @@ export {
   type QuarantineStatus,
   type ReleaseProposal,
 } from "./quarantine.js";
+export {
+  aggregateShardReports,
+  historicalDurations,
+  planShards,
+  type MergedShardReport,
+  type PlannedShard,
+  type ShardConflict,
+  type ShardPlan,
+  type ShardSummary,
+  type ShardTestInput,
+} from "./shard.js";
