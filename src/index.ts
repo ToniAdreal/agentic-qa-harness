@@ -52,3 +52,17 @@ export {
   type ShardSummary,
   type ShardTestInput,
 } from "./shard.js";
+export {
+  buildImpactIndex,
+  isConfigFile,
+  normalizePath,
+  selectAffectedTests,
+  type FallbackReason,
+  type ImpactIndex,
+  type ImpactIndexOptions,
+  type ImpactSelection,
+  type SelectedTest,
+  type SelectionReason,
+  type SelectOptions,
+  type SourceFile,
+} from "./impact.js";

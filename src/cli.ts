@@ -1,11 +1,12 @@
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { analyzeRuns, gateExitCode } from "./flake.js";
 import { generateCases, type PageSnapshot } from "./generate.js";
 import { parsePlaywrightJsonReport } from "./playwrightJson.js";
 import { renderFlakeReportJson, renderFlakeReportMarkdown } from "./report.js";
 import { aggregateShardReports, historicalDurations, planShards, type ShardTestInput } from "./shard.js";
+import { buildImpactIndex, selectAffectedTests, type SourceFile } from "./impact.js";
 
 function flagValue(argv: string[], name: string): string | undefined {
   const index = argv.indexOf(name);
@@ -118,6 +119,40 @@ export async function runMergeCli(
   };
 }
 
+const IMPACT_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"];
+const IMPACT_SKIP_DIRS = new Set(["node_modules", "dist", ".git", "reports", "test-results"]);
+
+async function collectSourceFiles(root: string, dir = root): Promise<SourceFile[]> {
+  const out: SourceFile[] = [];
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (!IMPACT_SKIP_DIRS.has(entry.name)) out.push(...(await collectSourceFiles(root, join(dir, entry.name))));
+    } else if (IMPACT_EXTENSIONS.some((ext) => entry.name.endsWith(ext))) {
+      const full = join(dir, entry.name);
+      out.push({ path: relative(root, full), content: await readFile(full, "utf8") });
+    }
+  }
+  return out;
+}
+
+/** impact --changed-files a.ts,b.ts [--root <dir>] [--smoke t1,t2] [--out impact.json] */
+export async function runImpactCli(
+  argv: string[],
+): Promise<{ exitCode: number; outPath: string; mode: string; selected: string[] }> {
+  const changedRaw = flagValue(argv, "--changed-files");
+  if (changedRaw === undefined) throw new Error("impact requires --changed-files <comma-separated paths>");
+  const root = flagValue(argv, "--root") ?? ".";
+  const files = await collectSourceFiles(root);
+  const index = buildImpactIndex(files);
+  const smokeRaw = flagValue(argv, "--smoke");
+  const selection = selectAffectedTests(index, changedRaw.split(",").map((p) => p.trim()).filter(Boolean), {
+    smokeTests: smokeRaw ? smokeRaw.split(",").map((p) => p.trim()).filter(Boolean) : undefined,
+  });
+  const outPath = flagValue(argv, "--out") ?? "reports/impact.json";
+  await writeJsonOut(outPath, selection);
+  return { exitCode: 0, outPath, mode: selection.mode, selected: selection.selected.map((s) => s.test) };
+}
+
 export async function main(argv: string[]): Promise<number> {
   const [command, ...rest] = argv;
   if (command === "flake") {
@@ -143,7 +178,12 @@ export async function main(argv: string[]): Promise<number> {
     console.log(`conflicts: ${result.conflicts.length ? result.conflicts.join(", ") : "(none)"}`);
     return result.exitCode;
   }
-  console.error("usage: cli.js <flake|generate|shard|merge> [options]");
+  if (command === "impact") {
+    const result = await runImpactCli(rest);
+    console.log(`impact selection: ${result.outPath} mode=${result.mode} selected=${result.selected.length}`);
+    return result.exitCode;
+  }
+  console.error("usage: cli.js <flake|generate|shard|merge|impact> [options]");
   return 2;
 }
 

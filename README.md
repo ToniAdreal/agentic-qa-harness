@@ -11,6 +11,7 @@ The system under test is [nextjs-checkout-demo](https://github.com/ToniAdreal/ne
 - **Flake detection** (`src/flake.ts`, `src/report.ts`) — repeated runs are aggregated per test: a test that both passed and failed is flaky with `flakeRate = fails / (passes + fails)`; a test that failed every run is a stable failure (real breakage), never a flake. Flaky tests above the threshold (strictly greater, default 10%) are quarantined in the report; tests with too few observations are `insufficient-data` and are never quarantined. The CI gate fails on stable failures only.
 - **Quarantine lifecycle governance** (`src/quarantine.ts`) — quarantines are ledger entries with a reason, an owner, an expiry date, and the flake-rate snapshot that justified them. Expired quarantines fail the CI gate by name (a configurable grace period downgrades expiry to a warning first), a budget caps how many tests may be isolated at once, and a quarantined test that passes N runs in a row is proposed for release — a human confirms, and the release is written back to the ledger as history.
 - **Parallel shard planning + aggregation** (`src/shard.ts`) — `planShards` assigns tests to N CI shards greedily by historical mean duration (unknown tests estimated at the known mean, or spread evenly by count with no history), deterministically; `aggregateShardReports` merges per-shard Playwright JSON reports into one verdict, naming cross-shard duplicate conflicts and flagging pass-in-one-shard/fail-in-another tests as flakes that do not fail the merged verdict alone, while stable failures do.
+- **Test impact analysis** (`src/impact.ts`) — `buildImpactIndex` builds a static import graph (relative, alias, `index.*`, and ESM `.js`→`.ts` resolution) and `selectAffectedTests` maps changed files to the tests that transitively depend on them, each with its reason chain. Unknown changed files and config/lockfile changes fall back to the full suite by name, `@smoke` tests always run, and tests whose closure contains a dynamic import always run — selection only ever widens on uncertainty.
 - **Playwright JSON ingestion** (`src/playwrightJson.ts`) — parses the Playwright JSON reporter format (nested suites, retry results, timeout mapping) into the flat results the flake analyzer consumes.
 
 ## Architecture
@@ -111,6 +112,25 @@ node dist/cli.js merge --shards-dir shard-reports/ --out reports/merged-shards.j
 
 `merge` reads one Playwright JSON report per shard and writes the merged verdict: totals, per-shard summaries, named `conflicts` (same testId in more than one shard — the plan should have placed it once), `flakyTestIds` (passed in one shard, failed in another; reported, not verdict-failing, same semantics as the flake gate), and `stableFailureTestIds` (failed, never passed; these fail the verdict and the CLI exit code unless `--no-gate`). A duplicate testId inside a single shard is a hard error.
 
+## Test impact analysis
+
+Running the whole suite on every change is safe and slow. `src/impact.ts` selects the tests a change can actually affect:
+
+```bash
+npm run build
+node dist/cli.js impact --changed-files src/cart.ts --out reports/impact.json
+# impact selection: reports/impact.json mode=selective selected=2
+```
+
+The report lists `selected` tests with per-test `reasons` (a `changed-dependency` reason carries the full chain, e.g. `src/money.ts -> src/cart.ts -> src/checkout.ts -> test/checkout.test.ts`), `skipped` tests, `counts`, and `estimatedSavingsRatio` (skipped / total). Fail-safe rules, in order:
+
+- A changed file that is **not in the index** (new, deleted, or unscanned) or a **config/lockfile change** (`package.json`, `tsconfig*.json`, `vitest.config.*`, `playwright.config.*`, CI workflows, lockfiles) selects the **full suite** (`mode: "full"`, named in `fallbackReasons`).
+- Tests marked `@smoke` in their content (or passed via `--smoke`) are **always** selected, even for an empty change set.
+- A test whose dependency closure contains a **dynamic `import()`** (or an unresolvable relative import) is always selected: the static graph cannot see where that import lands.
+
+Worked example (pinned by `test/impact.test.ts`): with `money <- cart <- checkout` and tests for cart, checkout, mail, and smoke, changing `src/money.ts` selects the cart and checkout tests plus smoke, skips the mail test, and reports the chain above; changing `src/ghost.ts` selects all four with `reason: "unknown-file"`.
+
+
 ## Case generation
 
 Template mode turns each accessible element into one candidate:
@@ -131,10 +151,11 @@ LLM mode is an adapter seam, not a bundled model client: pass `generateCases(sna
 - **The SUT is a demo.** Single-process Next.js app with a JSON file store and a mock PSP. Flake numbers here measure this suite against this demo on one machine; they are not a claim about any production system.
 - **Flake math is intentionally simple.** Rate + transition count over the runs you give it; no statistical confidence modeling. `minRuns` guards against judging from a single observation, nothing more.
 - **The quarantine ledger is a document, not a CI feature.** It governs the quarantine list and the gate verdict; it does not skip tests by itself and is not a CI platform's native quarantine. Storing and committing the JSON ledger is the caller's job.
+- **Impact analysis is a static graph, not coverage.** Dynamic imports, string-built paths, and runtime-read data files are invisible to it; the full-suite and dynamic-import fallbacks exist for exactly those holes, and a selective run is only as complete as the file set handed to `buildImpactIndex`.
 - **Serial e2e execution.** The demo's store is single-process, so the suite itself runs with one worker. Shard support is the planning and aggregation layer only: it balances a plan from historical durations and merges per-shard reports, but it does not execute shards in parallel — scheduling workers is the CI system's job.
 
 ## Tests
 
-`npm test` runs the unit suite — 59 tests across shard planning/aggregation (duration balance, unknown-duration estimation, cross-shard conflicts and flake flagging), flake math (including the strict-threshold boundary), quarantine lifecycle governance (expiry/grace boundaries, budget modes, fix-verification streaks, ledger round-trip), generation determinism and validation rejections, Playwright JSON parsing, report rendering, and CLI file outputs. `npm run test:e2e` runs the six Playwright specs against the demo. Mutation checks for this repo: reversing the quarantine comparison (`>` → `<`) turns 4 quarantine tests red; removing the expiry check in `evaluateQuarantineGovernance` turns 4 governance tests red.
+`npm test` runs the unit suite — 69 tests across test impact analysis (transitive selection, reason chains, unknown/config full-suite fallback, smoke and dynamic-import rules, CLI report), shard planning/aggregation (duration balance, unknown-duration estimation, cross-shard conflicts and flake flagging), flake math (including the strict-threshold boundary), quarantine lifecycle governance (expiry/grace boundaries, budget modes, fix-verification streaks, ledger round-trip), generation determinism and validation rejections, Playwright JSON parsing, report rendering, and CLI file outputs. `npm run test:e2e` runs the six Playwright specs against the demo. Mutation checks for this repo: reversing the quarantine comparison (`>` → `<`) turns 4 quarantine tests red; removing the expiry check in `evaluateQuarantineGovernance` turns 4 governance tests red.
 
-Local verification on 2026-12-20 (Node v24.22.1, Chromium headless shell): e2e suite 6/6 and a 3-run flake session (`npm run flake -- --runs 3`) reporting 6 stable-pass, 0 quarantined, gate exit 0. Unit suite 44/44 and `tsc --noEmit` clean as of 2026-12-22; 59/59 with shard planning/aggregation as of 2026-12-25 (mutation check: count-even assignment in place of duration balancing turns 4 shard tests red).
+Local verification on 2026-12-20 (Node v24.22.1, Chromium headless shell): e2e suite 6/6 and a 3-run flake session (`npm run flake -- --runs 3`) reporting 6 stable-pass, 0 quarantined, gate exit 0. Unit suite 44/44 and `tsc --noEmit` clean as of 2026-12-22; 59/59 with shard planning/aggregation as of 2026-12-25 (mutation check: count-even assignment in place of duration balancing turns 4 shard tests red); 69/69 with test impact analysis as of 2026-12-26 (mutation check: removing the unknown-file fallback turns 2 impact tests red).
