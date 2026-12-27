@@ -12,6 +12,7 @@ The system under test is [nextjs-checkout-demo](https://github.com/ToniAdreal/ne
 - **Quarantine lifecycle governance** (`src/quarantine.ts`) — quarantines are ledger entries with a reason, an owner, an expiry date, and the flake-rate snapshot that justified them. Expired quarantines fail the CI gate by name (a configurable grace period downgrades expiry to a warning first), a budget caps how many tests may be isolated at once, and a quarantined test that passes N runs in a row is proposed for release — a human confirms, and the release is written back to the ledger as history.
 - **Parallel shard planning + aggregation** (`src/shard.ts`) — `planShards` assigns tests to N CI shards greedily by historical mean duration (unknown tests estimated at the known mean, or spread evenly by count with no history), deterministically; `aggregateShardReports` merges per-shard Playwright JSON reports into one verdict, naming cross-shard duplicate conflicts and flagging pass-in-one-shard/fail-in-another tests as flakes that do not fail the merged verdict alone, while stable failures do.
 - **Test impact analysis** (`src/impact.ts`) — `buildImpactIndex` builds a static import graph (relative, alias, `index.*`, and ESM `.js`→`.ts` resolution) and `selectAffectedTests` maps changed files to the tests that transitively depend on them, each with its reason chain. Unknown changed files and config/lockfile changes fall back to the full suite by name, `@smoke` tests always run, and tests whose closure contains a dynamic import always run — selection only ever widens on uncertainty.
+- **JUnit XML export** (`src/junit.ts`) — flake verdicts and shard-merged results rendered as Surefire-shaped JUnit XML for GitHub Actions/Jenkins/GitLab native test reporting, with flake and quarantine state preserved as named testcase properties instead of being squeezed into pass/fail.
 - **Playwright JSON ingestion** (`src/playwrightJson.ts`) — parses the Playwright JSON reporter format (nested suites, retry results, timeout mapping) into the flat results the flake analyzer consumes.
 
 ## Architecture
@@ -131,6 +132,24 @@ The report lists `selected` tests with per-test `reasons` (a `changed-dependency
 Worked example (pinned by `test/impact.test.ts`): with `money <- cart <- checkout` and tests for cart, checkout, mail, and smoke, changing `src/money.ts` selects the cart and checkout tests plus smoke, skips the mail test, and reports the chain above; changing `src/ghost.ts` selects all four with `reason: "unknown-file"`.
 
 
+## JUnit XML export
+
+Markdown and JSON reports are for humans and scripts; CI systems want JUnit. Both result shapes export:
+
+```bash
+node dist/cli.js flake --runs-dir runs/ --out reports/ --junit reports/junit.xml
+node dist/cli.js merge --shards-dir shard-reports/ --out reports/merged.json --junit reports/junit.xml
+```
+
+The flake export is a *verdict* report, one testcase per test, mapped to match the gate exactly: a stable failure is a `<failure type="stable-failure">`, a quarantined flake and an insufficient-data test are `<skipped>` with the reason in the message (never silently passed), and a flaky test at or below the threshold passes with `flakeRate`, `passes`/`fails`, `transitions`, and `quarantined` as testcase properties. Counts reconcile with the JSON report (`tests = totalTests`, `failures = stableFail`, `skipped = quarantined + insufficientData`); durations summed across runs become `time` attributes. From the example input above, the root element is:
+
+```xml
+<testsuites name="agentic-qa-harness" tests="4" failures="1" errors="0" skipped="2" time="12.000">
+```
+
+The merge export is faithful instead: one testsuite per shard, one testcase per reported occurrence, counts equal to the merged JSON totals. A cross-shard flake's failing occurrence therefore shows as a `<failure>` named with `crossShardFlake`/`crossShardConflict` properties even though the merged gate does not fail on it alone — use the flake export for the gate-aligned view. All titles are sanitized to XML 1.0 legal characters and escaped, so a test named `pay <now> & "go"` cannot break the document. A valueless `--junit` is a named CLI error, never a silent skip.
+
+
 ## Case generation
 
 Template mode turns each accessible element into one candidate:
@@ -152,10 +171,11 @@ LLM mode is an adapter seam, not a bundled model client: pass `generateCases(sna
 - **Flake math is intentionally simple.** Rate + transition count over the runs you give it; no statistical confidence modeling. `minRuns` guards against judging from a single observation, nothing more.
 - **The quarantine ledger is a document, not a CI feature.** It governs the quarantine list and the gate verdict; it does not skip tests by itself and is not a CI platform's native quarantine. Storing and committing the JSON ledger is the caller's job.
 - **Impact analysis is a static graph, not coverage.** Dynamic imports, string-built paths, and runtime-read data files are invisible to it; the full-suite and dynamic-import fallbacks exist for exactly those holes, and a selective run is only as complete as the file set handed to `buildImpactIndex`.
+- **JUnit is a Surefire-shaped subset.** `testsuites`/`testsuite`/`testcase` with `failure`, `skipped`, and `properties`; no `system-out`/`system-err`, attachments, or vendor extensions. Properties are how flake/quarantine state survives — consumers that ignore properties see only the gate-aligned pass/fail/skip mapping.
 - **Serial e2e execution.** The demo's store is single-process, so the suite itself runs with one worker. Shard support is the planning and aggregation layer only: it balances a plan from historical durations and merges per-shard reports, but it does not execute shards in parallel — scheduling workers is the CI system's job.
 
 ## Tests
 
-`npm test` runs the unit suite — 69 tests across test impact analysis (transitive selection, reason chains, unknown/config full-suite fallback, smoke and dynamic-import rules, CLI report), shard planning/aggregation (duration balance, unknown-duration estimation, cross-shard conflicts and flake flagging), flake math (including the strict-threshold boundary), quarantine lifecycle governance (expiry/grace boundaries, budget modes, fix-verification streaks, ledger round-trip), generation determinism and validation rejections, Playwright JSON parsing, report rendering, and CLI file outputs. `npm run test:e2e` runs the six Playwright specs against the demo. Mutation checks for this repo: reversing the quarantine comparison (`>` → `<`) turns 4 quarantine tests red; removing the expiry check in `evaluateQuarantineGovernance` turns 4 governance tests red.
+`npm test` runs the unit suite — 81 tests across JUnit XML export (gate-aligned verdict mapping, JSON count reconciliation, escaping/sanitizing golden, per-shard merge suites, CLI `--junit`), test impact analysis (transitive selection, reason chains, unknown/config full-suite fallback, smoke and dynamic-import rules, CLI report), shard planning/aggregation (duration balance, unknown-duration estimation, cross-shard conflicts and flake flagging), flake math (including the strict-threshold boundary), quarantine lifecycle governance (expiry/grace boundaries, budget modes, fix-verification streaks, ledger round-trip), generation determinism and validation rejections, Playwright JSON parsing, report rendering, and CLI file outputs. `npm run test:e2e` runs the six Playwright specs against the demo. Mutation checks for this repo: reversing the quarantine comparison (`>` → `<`) turns 4 quarantine tests red; removing the expiry check in `evaluateQuarantineGovernance` turns 4 governance tests red.
 
-Local verification on 2026-12-20 (Node v24.22.1, Chromium headless shell): e2e suite 6/6 and a 3-run flake session (`npm run flake -- --runs 3`) reporting 6 stable-pass, 0 quarantined, gate exit 0. Unit suite 44/44 and `tsc --noEmit` clean as of 2026-12-22; 59/59 with shard planning/aggregation as of 2026-12-25 (mutation check: count-even assignment in place of duration balancing turns 4 shard tests red); 69/69 with test impact analysis as of 2026-12-26 (mutation check: removing the unknown-file fallback turns 2 impact tests red).
+Local verification on 2026-12-20 (Node v24.22.1, Chromium headless shell): e2e suite 6/6 and a 3-run flake session (`npm run flake -- --runs 3`) reporting 6 stable-pass, 0 quarantined, gate exit 0. Unit suite 44/44 and `tsc --noEmit` clean as of 2026-12-22; 59/59 with shard planning/aggregation as of 2026-12-25 (mutation check: count-even assignment in place of duration balancing turns 4 shard tests red); 69/69 with test impact analysis as of 2026-12-26 (mutation check: removing the unknown-file fallback turns 2 impact tests red); 81/81 with JUnit XML export as of 2026-12-27 (mutation check: rendering a quarantined flake as a pass turns 3 junit tests red).

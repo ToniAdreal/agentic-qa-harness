@@ -66,3 +66,11 @@ export {
   type SelectOptions,
   type SourceFile,
 } from "./impact.js";
+export {
+  escapeXmlAttr,
+  escapeXmlText,
+  renderFlakeJunitXml,
+  renderMergedShardJunitXml,
+  sanitizeXmlChars,
+  type FlakeJunitOptions,
+} from "./junit.js";

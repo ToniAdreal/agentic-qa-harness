@@ -6,11 +6,26 @@ import { generateCases, type PageSnapshot } from "./generate.js";
 import { parsePlaywrightJsonReport } from "./playwrightJson.js";
 import { renderFlakeReportJson, renderFlakeReportMarkdown } from "./report.js";
 import { aggregateShardReports, historicalDurations, planShards, type ShardTestInput } from "./shard.js";
+import { renderFlakeJunitXml, renderMergedShardJunitXml } from "./junit.js";
 import { buildImpactIndex, selectAffectedTests, type SourceFile } from "./impact.js";
 
 function flagValue(argv: string[], name: string): string | undefined {
   const index = argv.indexOf(name);
   return index >= 0 ? argv[index + 1] : undefined;
+}
+
+/** --junit <path>: present-but-valueless is a named error, never a silent skip. */
+function junitPath(argv: string[]): string | undefined {
+  if (!argv.includes("--junit")) return undefined;
+  const value = flagValue(argv, "--junit");
+  if (!value || value.startsWith("--")) throw new Error("--junit requires a <path> argument");
+  return value;
+}
+
+async function writeTextOut(outPath: string, content: string): Promise<void> {
+  const outDir = outPath.includes("/") ? outPath.slice(0, outPath.lastIndexOf("/")) : ".";
+  await mkdir(outDir, { recursive: true });
+  await writeFile(outPath, content);
 }
 
 export interface FlakeCliResult {
@@ -19,6 +34,7 @@ export interface FlakeCliResult {
   reportJsonPath: string;
   quarantined: string[];
   stableFailures: string[];
+  junitPath?: string;
 }
 
 export async function runFlakeCli(argv: string[]): Promise<FlakeCliResult> {
@@ -41,12 +57,25 @@ export async function runFlakeCli(argv: string[]): Promise<FlakeCliResult> {
   const reportJsonPath = join(outDir, "flake-report.json");
   await writeFile(reportMarkdownPath, renderFlakeReportMarkdown(analysis, meta));
   await writeFile(reportJsonPath, renderFlakeReportJson(analysis, meta));
+  const junit = junitPath(argv);
+  if (junit) {
+    const durationsMs: Record<string, number> = {};
+    for (const run of runs) {
+      for (const result of run) {
+        if (typeof result.durationMs === "number" && Number.isFinite(result.durationMs) && result.durationMs >= 0) {
+          durationsMs[result.testId] = (durationsMs[result.testId] ?? 0) + result.durationMs;
+        }
+      }
+    }
+    await writeTextOut(junit, renderFlakeJunitXml(analysis, meta, undefined, { durationsMs }));
+  }
   return {
     exitCode: argv.includes("--no-gate") ? 0 : gateExitCode(analysis),
     reportMarkdownPath,
     reportJsonPath,
     quarantined: analysis.quarantined.map((t) => t.testId),
     stableFailures: analysis.stableFailures.map((t) => t.testId),
+    ...(junit ? { junitPath: junit } : {}),
   };
 }
 
@@ -102,20 +131,26 @@ export async function runShardCli(argv: string[]): Promise<{ exitCode: number; o
   return { exitCode: 0, outPath, imbalanceMs: plan.imbalanceMs };
 }
 
-/** merge --shards-dir <dir of per-shard Playwright JSON> [--out merged.json] [--no-gate] */
+/** merge --shards-dir <dir of per-shard Playwright JSON> [--out merged.json] [--junit junit.xml] [--suite name] [--no-gate] */
 export async function runMergeCli(
   argv: string[],
-): Promise<{ exitCode: number; outPath: string; verdict: string; conflicts: string[] }> {
+): Promise<{ exitCode: number; outPath: string; verdict: string; conflicts: string[]; junitPath?: string }> {
   const shardsDir = flagValue(argv, "--shards-dir") ?? flagValue(argv, "--merge");
   if (!shardsDir) throw new Error("merge requires --shards-dir <dir of per-shard Playwright JSON reports>");
   const merged = aggregateShardReports(await readPlaywrightDir(shardsDir));
   const outPath = flagValue(argv, "--out") ?? "reports/merged-shards.json";
   await writeJsonOut(outPath, merged);
+  const junit = junitPath(argv);
+  if (junit) {
+    const meta = { suite: flagValue(argv, "--suite") ?? "agentic-qa-harness", generatedAt: new Date().toISOString() };
+    await writeTextOut(junit, renderMergedShardJunitXml(merged, meta));
+  }
   return {
     exitCode: argv.includes("--no-gate") ? 0 : merged.verdict === "fail" ? 1 : 0,
     outPath,
     verdict: merged.verdict,
     conflicts: merged.conflicts.map((c) => c.testId),
+    ...(junit ? { junitPath: junit } : {}),
   };
 }
 
@@ -160,6 +195,7 @@ export async function main(argv: string[]): Promise<number> {
     console.log(`flake report: ${result.reportMarkdownPath}`);
     console.log(`quarantined: ${result.quarantined.length ? result.quarantined.join(", ") : "(none)"}`);
     console.log(`stable failures: ${result.stableFailures.length ? result.stableFailures.join(", ") : "(none)"}`);
+    if (result.junitPath) console.log(`junit report: ${result.junitPath}`);
     return result.exitCode;
   }
   if (command === "generate") {
@@ -176,6 +212,7 @@ export async function main(argv: string[]): Promise<number> {
     const result = await runMergeCli(rest);
     console.log(`merged shard report: ${result.outPath} verdict=${result.verdict}`);
     console.log(`conflicts: ${result.conflicts.length ? result.conflicts.join(", ") : "(none)"}`);
+    if (result.junitPath) console.log(`junit report: ${result.junitPath}`);
     return result.exitCode;
   }
   if (command === "impact") {
