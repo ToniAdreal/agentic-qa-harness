@@ -8,6 +8,13 @@ import { renderFlakeReportJson, renderFlakeReportMarkdown } from "./report.js";
 import { aggregateShardReports, historicalDurations, planShards, type ShardTestInput } from "./shard.js";
 import { renderFlakeJunitXml, renderMergedShardJunitXml } from "./junit.js";
 import { buildImpactIndex, selectAffectedTests, type SourceFile } from "./impact.js";
+import {
+  evaluateFlakeBudget,
+  flakeBudgetGateExitCode,
+  parseFlakeBudgetPolicy,
+  type FlakeBudgetPolicy,
+  type FlakeBudgetReport,
+} from "./flakeBudget.js";
 
 function flagValue(argv: string[], name: string): string | undefined {
   const index = argv.indexOf(name);
@@ -20,6 +27,36 @@ function junitPath(argv: string[]): string | undefined {
   const value = flagValue(argv, "--junit");
   if (!value || value.startsWith("--")) throw new Error("--junit requires a <path> argument");
   return value;
+}
+
+/**
+ * --flake-budget <policy.json | '{"maxSuiteFlakeRate":0.1}'>: present-but-
+ * valueless or malformed is a named error, never a silent skip. The value
+ * is a path to a JSON policy file, or inline JSON starting with "{".
+ */
+async function flakeBudgetPolicy(argv: string[]): Promise<FlakeBudgetPolicy | undefined> {
+  if (!argv.includes("--flake-budget")) return undefined;
+  const value = flagValue(argv, "--flake-budget");
+  if (!value || value.startsWith("--")) {
+    throw new Error("--flake-budget requires a <policy.json path or inline JSON> argument");
+  }
+  let raw: string;
+  if (value.trimStart().startsWith("{")) {
+    raw = value;
+  } else {
+    try {
+      raw = await readFile(value, "utf8");
+    } catch {
+      throw new Error(`--flake-budget policy file not readable: ${value}`);
+    }
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`--flake-budget policy is not valid JSON: ${value}`);
+  }
+  return parseFlakeBudgetPolicy(parsed);
 }
 
 async function writeTextOut(outPath: string, content: string): Promise<void> {
@@ -35,6 +72,7 @@ export interface FlakeCliResult {
   quarantined: string[];
   stableFailures: string[];
   junitPath?: string;
+  flakeBudget?: FlakeBudgetReport;
 }
 
 export async function runFlakeCli(argv: string[]): Promise<FlakeCliResult> {
@@ -51,12 +89,14 @@ export async function runFlakeCli(argv: string[]): Promise<FlakeCliResult> {
     runs.push(parsePlaywrightJsonReport(parsed));
   }
   const analysis = analyzeRuns(runs, { threshold });
+  const policy = await flakeBudgetPolicy(argv);
+  const budget = policy ? evaluateFlakeBudget(analysis, policy) : undefined;
   const meta = { suite: flagValue(argv, "--suite") ?? "agentic-qa-harness", generatedAt: new Date().toISOString() };
   await mkdir(outDir, { recursive: true });
   const reportMarkdownPath = join(outDir, "flake-report.md");
   const reportJsonPath = join(outDir, "flake-report.json");
-  await writeFile(reportMarkdownPath, renderFlakeReportMarkdown(analysis, meta));
-  await writeFile(reportJsonPath, renderFlakeReportJson(analysis, meta));
+  await writeFile(reportMarkdownPath, renderFlakeReportMarkdown(analysis, meta, undefined, budget));
+  await writeFile(reportJsonPath, renderFlakeReportJson(analysis, meta, undefined, budget));
   const junit = junitPath(argv);
   if (junit) {
     const durationsMs: Record<string, number> = {};
@@ -70,12 +110,18 @@ export async function runFlakeCli(argv: string[]): Promise<FlakeCliResult> {
     await writeTextOut(junit, renderFlakeJunitXml(analysis, meta, undefined, { durationsMs }));
   }
   return {
-    exitCode: argv.includes("--no-gate") ? 0 : gateExitCode(analysis),
+    exitCode:
+      argv.includes("--no-gate")
+        ? 0
+        : gateExitCode(analysis) === 1 || (budget ? flakeBudgetGateExitCode(budget) : 0) === 1
+          ? 1
+          : 0,
     reportMarkdownPath,
     reportJsonPath,
     quarantined: analysis.quarantined.map((t) => t.testId),
     stableFailures: analysis.stableFailures.map((t) => t.testId),
     ...(junit ? { junitPath: junit } : {}),
+    ...(budget ? { flakeBudget: budget } : {}),
   };
 }
 
@@ -131,26 +177,51 @@ export async function runShardCli(argv: string[]): Promise<{ exitCode: number; o
   return { exitCode: 0, outPath, imbalanceMs: plan.imbalanceMs };
 }
 
-/** merge --shards-dir <dir of per-shard Playwright JSON> [--out merged.json] [--junit junit.xml] [--suite name] [--no-gate] */
+/** merge --shards-dir <dir of per-shard Playwright JSON> [--out merged.json] [--junit junit.xml] [--suite name] [--flake-budget policy] [--threshold 0.1] [--no-gate] */
 export async function runMergeCli(
   argv: string[],
-): Promise<{ exitCode: number; outPath: string; verdict: string; conflicts: string[]; junitPath?: string }> {
+): Promise<{
+  exitCode: number;
+  outPath: string;
+  verdict: string;
+  conflicts: string[];
+  junitPath?: string;
+  flakeBudget?: FlakeBudgetReport;
+}> {
   const shardsDir = flagValue(argv, "--shards-dir") ?? flagValue(argv, "--merge");
   if (!shardsDir) throw new Error("merge requires --shards-dir <dir of per-shard Playwright JSON reports>");
-  const merged = aggregateShardReports(await readPlaywrightDir(shardsDir));
+  const shardReports = await readPlaywrightDir(shardsDir);
+  const merged = aggregateShardReports(shardReports);
+  // Budget is judged on the merged picture: each shard report is one
+  // observation round, minRuns 1 because a correctly sharded test is
+  // observed exactly once; cross-shard duplicates are the flakes.
+  const policy = await flakeBudgetPolicy(argv);
+  const thresholdRaw = flagValue(argv, "--threshold");
+  const budget = policy
+    ? evaluateFlakeBudget(
+        analyzeRuns(shardReports, { threshold: thresholdRaw === undefined ? 0.1 : Number(thresholdRaw), minRuns: 1 }),
+        policy,
+      )
+    : undefined;
   const outPath = flagValue(argv, "--out") ?? "reports/merged-shards.json";
-  await writeJsonOut(outPath, merged);
+  await writeJsonOut(outPath, budget ? { ...merged, flakeBudget: budget } : merged);
   const junit = junitPath(argv);
   if (junit) {
     const meta = { suite: flagValue(argv, "--suite") ?? "agentic-qa-harness", generatedAt: new Date().toISOString() };
     await writeTextOut(junit, renderMergedShardJunitXml(merged, meta));
   }
   return {
-    exitCode: argv.includes("--no-gate") ? 0 : merged.verdict === "fail" ? 1 : 0,
+    exitCode:
+      argv.includes("--no-gate")
+        ? 0
+        : merged.verdict === "fail" || (budget ? flakeBudgetGateExitCode(budget) : 0) === 1
+          ? 1
+          : 0,
     outPath,
     verdict: merged.verdict,
     conflicts: merged.conflicts.map((c) => c.testId),
     ...(junit ? { junitPath: junit } : {}),
+    ...(budget ? { flakeBudget: budget } : {}),
   };
 }
 
@@ -196,6 +267,10 @@ export async function main(argv: string[]): Promise<number> {
     console.log(`quarantined: ${result.quarantined.length ? result.quarantined.join(", ") : "(none)"}`);
     console.log(`stable failures: ${result.stableFailures.length ? result.stableFailures.join(", ") : "(none)"}`);
     if (result.junitPath) console.log(`junit report: ${result.junitPath}`);
+    if (result.flakeBudget) {
+      console.log(`flake budget: ${result.flakeBudget.verdict}`);
+      for (const reason of result.flakeBudget.reasons) console.log(`  ${reason}`);
+    }
     return result.exitCode;
   }
   if (command === "generate") {
@@ -213,6 +288,10 @@ export async function main(argv: string[]): Promise<number> {
     console.log(`merged shard report: ${result.outPath} verdict=${result.verdict}`);
     console.log(`conflicts: ${result.conflicts.length ? result.conflicts.join(", ") : "(none)"}`);
     if (result.junitPath) console.log(`junit report: ${result.junitPath}`);
+    if (result.flakeBudget) {
+      console.log(`flake budget: ${result.flakeBudget.verdict}`);
+      for (const reason of result.flakeBudget.reasons) console.log(`  ${reason}`);
+    }
     return result.exitCode;
   }
   if (command === "impact") {

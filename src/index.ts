@@ -74,3 +74,12 @@ export {
   sanitizeXmlChars,
   type FlakeJunitOptions,
 } from "./junit.js";
+export {
+  evaluateFlakeBudget,
+  flakeBudgetGateExitCode,
+  parseFlakeBudgetPolicy,
+  type FlakeBudgetCheck,
+  type FlakeBudgetCheckName,
+  type FlakeBudgetPolicy,
+  type FlakeBudgetReport,
+} from "./flakeBudget.js";
