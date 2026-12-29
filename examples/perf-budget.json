@@ -1,0 +1,5 @@
+{
+  "defaults": { "lcpMs": 2500, "cls": 0.1, "inpMs": 200, "ttfbMs": 800 },
+  "routes": { "/checkout": { "lcpMs": 3000 } },
+  "regressionTolerancePct": 0.1
+}

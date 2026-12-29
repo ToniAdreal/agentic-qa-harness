@@ -2,6 +2,7 @@ import type { FlakeAnalysis, TestFlakeStats } from "./flake.js";
 import type { GovernanceReport } from "./quarantine.js";
 import type { ReportMeta } from "./report.js";
 import type { MergedShardReport } from "./shard.js";
+import type { PerfBudgetReport } from "./perfBudget.js";
 
 /**
  * JUnit XML export (Surefire-shaped subset) for CI-native test reports:
@@ -354,4 +355,52 @@ export function renderMergedShardJunitXml(
     };
   });
   return renderDocument(suite, suites);
+}
+
+/**
+ * Performance budget JUnit export: one testcase per perf check
+ * (route + metric + kind), so counts reconcile with the JSON report
+ * (tests = checks.length, failures = breaches + missing + regressions).
+ * Breach / missing / regression checks are <failure> with the check
+ * message; improvements and passes carry actual/budget/baseline/delta
+ * as properties. A missing metric has no actual property invented.
+ */
+export function renderPerfBudgetJunitXml(report: PerfBudgetReport, meta: ReportMeta): string {
+  const { suite, timestamp } = checkedMeta(meta);
+  if (!report || !Array.isArray(report.checks)) {
+    throw new Error("renderPerfBudgetJunitXml requires a perf budget report with a checks array");
+  }
+  const cases: JunitCase[] = report.checks.map((check) => {
+    const properties: [string, string][] = [
+      ["route", check.route],
+      ["metric", check.metric],
+      ["kind", check.kind],
+      ["status", check.status],
+    ];
+    if (check.actual !== null) properties.push(["actual", String(check.actual)]);
+    if (check.budget !== null) properties.push(["budget", String(check.budget)]);
+    if (check.baseline !== null) properties.push(["baseline", String(check.baseline)]);
+    if (check.delta !== null) properties.push(["delta", String(check.delta)]);
+    if (check.deltaPct !== null) properties.push(["deltaPct", check.deltaPct.toFixed(4)]);
+    const base: JunitCase = {
+      classname: `${suite} perf`,
+      name: `${check.route} ${check.metric} (${check.kind})`,
+      properties,
+    };
+    if (check.status === "breach" || check.status === "missing" || check.status === "regression") {
+      return { ...base, failure: { message: check.message, type: `perf-${check.status}`, text: check.message } };
+    }
+    return base;
+  });
+  return renderDocument(suite, [
+    {
+      name: `${suite} perf`,
+      timestamp,
+      properties: [
+        ["perfVerdict", report.verdict],
+        ["routesEvaluated", String(report.routesEvaluated)],
+      ] as [string, string][],
+      cases,
+    },
+  ]);
 }

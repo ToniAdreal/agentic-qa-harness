@@ -6,7 +6,7 @@ import { generateCases, type PageSnapshot } from "./generate.js";
 import { parsePlaywrightJsonReport, playwrightReportStartTime } from "./playwrightJson.js";
 import { renderFlakeReportJson, renderFlakeReportMarkdown } from "./report.js";
 import { aggregateShardReports, historicalDurations, planShards, type ShardTestInput } from "./shard.js";
-import { renderFlakeJunitXml, renderMergedShardJunitXml } from "./junit.js";
+import { renderFlakeJunitXml, renderMergedShardJunitXml, renderPerfBudgetJunitXml } from "./junit.js";
 import { buildImpactIndex, selectAffectedTests, type SourceFile } from "./impact.js";
 import {
   clusterFailures,
@@ -23,6 +23,16 @@ import {
   type FlakeBudgetPolicy,
   type FlakeBudgetReport,
 } from "./flakeBudget.js";
+import {
+  evaluatePerfBudget,
+  parsePerfBudgetPolicy,
+  parseRouteMetrics,
+  perfBudgetGateExitCode,
+  renderPerfBudgetJson,
+  renderPerfBudgetMarkdown,
+  type PerfBudgetReport,
+  type RouteMetrics,
+} from "./perfBudget.js";
 
 function flagValue(argv: string[], name: string): string | undefined {
   const index = argv.indexOf(name);
@@ -67,6 +77,54 @@ async function flakeBudgetPolicy(argv: string[]): Promise<FlakeBudgetPolicy | un
   return parseFlakeBudgetPolicy(parsed);
 }
 
+
+async function readJsonFlagFile(argv: string[], name: string, label: string): Promise<unknown> {
+  const value = flagValue(argv, name);
+  if (!value || value.startsWith("--")) throw new Error(`${name} requires a <${label}> argument`);
+  let raw: string;
+  if (value.trimStart().startsWith("{") || value.trimStart().startsWith("[")) {
+    raw = value;
+  } else {
+    try {
+      raw = await readFile(value, "utf8");
+    } catch {
+      throw new Error(`${name} file not readable: ${value}`);
+    }
+  }
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error(`${name} is not valid JSON: ${value}`);
+  }
+}
+
+/**
+ * --perf-metrics <metrics.json> --perf-budget <policy.json|inline>
+ * [--perf-baseline <baseline.json>]: all-or-named-error. Supplying any
+ * perf flag without metrics+budget is rejected, never silently skipped.
+ */
+async function perfBudgetFromFlags(argv: string[]): Promise<PerfBudgetReport | undefined> {
+  const hasAny = ["--perf-metrics", "--perf-budget", "--perf-baseline"].some((f) => argv.includes(f));
+  if (!hasAny) return undefined;
+  if (!argv.includes("--perf-metrics") || !argv.includes("--perf-budget")) {
+    throw new Error("--perf-metrics and --perf-budget must be supplied together");
+  }
+  const metrics = parseRouteMetrics(
+    await readJsonFlagFile(argv, "--perf-metrics", "metrics.json path or inline JSON array"),
+    "perf metrics",
+  );
+  const policy = parsePerfBudgetPolicy(
+    await readJsonFlagFile(argv, "--perf-budget", "policy.json path or inline JSON"),
+  );
+  const baseline: RouteMetrics[] | undefined = argv.includes("--perf-baseline")
+    ? parseRouteMetrics(
+        await readJsonFlagFile(argv, "--perf-baseline", "baseline.json path or inline JSON array"),
+        "perf baseline",
+      )
+    : undefined;
+  return evaluatePerfBudget(metrics, policy, baseline ? { baseline } : {});
+}
+
 async function writeTextOut(outPath: string, content: string): Promise<void> {
   const outDir = outPath.includes("/") ? outPath.slice(0, outPath.lastIndexOf("/")) : ".";
   await mkdir(outDir, { recursive: true });
@@ -81,6 +139,7 @@ export interface FlakeCliResult {
   stableFailures: string[];
   junitPath?: string;
   flakeBudget?: FlakeBudgetReport;
+  perfBudget?: PerfBudgetReport;
 }
 
 export async function runFlakeCli(argv: string[]): Promise<FlakeCliResult> {
@@ -99,12 +158,13 @@ export async function runFlakeCli(argv: string[]): Promise<FlakeCliResult> {
   const analysis = analyzeRuns(runs, { threshold });
   const policy = await flakeBudgetPolicy(argv);
   const budget = policy ? evaluateFlakeBudget(analysis, policy) : undefined;
+  const perf = await perfBudgetFromFlags(argv);
   const meta = { suite: flagValue(argv, "--suite") ?? "agentic-qa-harness", generatedAt: new Date().toISOString() };
   await mkdir(outDir, { recursive: true });
   const reportMarkdownPath = join(outDir, "flake-report.md");
   const reportJsonPath = join(outDir, "flake-report.json");
-  await writeFile(reportMarkdownPath, renderFlakeReportMarkdown(analysis, meta, undefined, budget));
-  await writeFile(reportJsonPath, renderFlakeReportJson(analysis, meta, undefined, budget));
+  await writeFile(reportMarkdownPath, renderFlakeReportMarkdown(analysis, meta, undefined, budget, perf));
+  await writeFile(reportJsonPath, renderFlakeReportJson(analysis, meta, undefined, budget, perf));
   const junit = junitPath(argv);
   if (junit) {
     const durationsMs: Record<string, number> = {};
@@ -118,10 +178,15 @@ export async function runFlakeCli(argv: string[]): Promise<FlakeCliResult> {
     await writeTextOut(junit, renderFlakeJunitXml(analysis, meta, undefined, { durationsMs }));
   }
   return {
+    // Composition order is pinned: flake gate, flake budget, perf
+    // budget. All three are always evaluated and reported; the exit
+    // code is 1 if any of them fails.
     exitCode:
       argv.includes("--no-gate")
         ? 0
-        : gateExitCode(analysis) === 1 || (budget ? flakeBudgetGateExitCode(budget) : 0) === 1
+        : gateExitCode(analysis) === 1 ||
+            (budget ? flakeBudgetGateExitCode(budget) : 0) === 1 ||
+            (perf ? perfBudgetGateExitCode(perf) : 0) === 1
           ? 1
           : 0,
     reportMarkdownPath,
@@ -130,6 +195,44 @@ export async function runFlakeCli(argv: string[]): Promise<FlakeCliResult> {
     stableFailures: analysis.stableFailures.map((t) => t.testId),
     ...(junit ? { junitPath: junit } : {}),
     ...(budget ? { flakeBudget: budget } : {}),
+    ...(perf ? { perfBudget: perf } : {}),
+  };
+}
+
+export interface PerfCliResult {
+  exitCode: number;
+  reportMarkdownPath: string;
+  reportJsonPath: string;
+  junitPath?: string;
+  perfBudget: PerfBudgetReport;
+}
+
+/**
+ * perf --perf-metrics <metrics.json> --perf-budget <policy>
+ *      [--perf-baseline <baseline.json>] [--out <dir>] [--junit <path>]
+ *      [--suite name] [--no-gate]
+ *
+ * Standalone web-vitals budget gate over caller-recorded metrics.
+ * The same flags on `flake` compose with the flake gates instead.
+ */
+export async function runPerfCli(argv: string[]): Promise<PerfCliResult> {
+  const perf = await perfBudgetFromFlags(argv);
+  if (!perf) throw new Error("perf requires --perf-metrics <metrics.json> and --perf-budget <policy>");
+  const meta = { suite: flagValue(argv, "--suite") ?? "agentic-qa-harness", generatedAt: new Date().toISOString() };
+  const outDir = flagValue(argv, "--out") ?? "reports";
+  await mkdir(outDir, { recursive: true });
+  const reportMarkdownPath = join(outDir, "perf-report.md");
+  const reportJsonPath = join(outDir, "perf-report.json");
+  await writeFile(reportMarkdownPath, renderPerfBudgetMarkdown(perf, meta));
+  await writeFile(reportJsonPath, renderPerfBudgetJson(perf, meta));
+  const junit = junitPath(argv);
+  if (junit) await writeTextOut(junit, renderPerfBudgetJunitXml(perf, meta));
+  return {
+    exitCode: argv.includes("--no-gate") ? 0 : perfBudgetGateExitCode(perf),
+    reportMarkdownPath,
+    reportJsonPath,
+    ...(junit ? { junitPath: junit } : {}),
+    perfBudget: perf,
   };
 }
 
@@ -392,6 +495,21 @@ export async function main(argv: string[]): Promise<number> {
       console.log(`flake budget: ${result.flakeBudget.verdict}`);
       for (const reason of result.flakeBudget.reasons) console.log(`  ${reason}`);
     }
+    if (result.perfBudget) {
+      console.log(`perf budget: ${result.perfBudget.verdict}`);
+      for (const reason of result.perfBudget.reasons) console.log(`  ${reason}`);
+    }
+    return result.exitCode;
+  }
+  if (command === "perf") {
+    const result = await runPerfCli(rest);
+    console.log(`perf report: ${result.reportMarkdownPath}`);
+    console.log(`perf budget: ${result.perfBudget.verdict}`);
+    for (const reason of result.perfBudget.reasons) console.log(`  ${reason}`);
+    if (result.perfBudget.improvements.length > 0) {
+      console.log(`improvements: ${result.perfBudget.improvements.join(", ")}`);
+    }
+    if (result.junitPath) console.log(`junit report: ${result.junitPath}`);
     return result.exitCode;
   }
   if (command === "generate") {
@@ -432,7 +550,7 @@ export async function main(argv: string[]): Promise<number> {
     console.log(`impact selection: ${result.outPath} mode=${result.mode} selected=${result.selected.length}`);
     return result.exitCode;
   }
-  console.error("usage: cli.js <flake|generate|shard|merge|impact|cluster> [options]");
+  console.error("usage: cli.js <flake|perf|generate|shard|merge|impact|cluster> [options]");
   return 2;
 }
 

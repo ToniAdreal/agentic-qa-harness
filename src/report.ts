@@ -1,6 +1,7 @@
 import type { FlakeAnalysis, TestFlakeStats } from "./flake.js";
 import type { GovernanceReport } from "./quarantine.js";
 import type { FlakeBudgetReport } from "./flakeBudget.js";
+import type { PerfBudgetReport } from "./perfBudget.js";
 
 export interface ReportMeta {
   suite: string;
@@ -27,6 +28,7 @@ export function renderFlakeReportMarkdown(
   meta: ReportMeta,
   governance?: GovernanceReport,
   budget?: FlakeBudgetReport,
+  perf?: PerfBudgetReport,
 ): string {
   const s = analysis.summary;
   const sorted = [...analysis.tests].sort(
@@ -86,6 +88,17 @@ export function renderFlakeReportMarkdown(
     }
     lines.push("");
   }
+  if (perf) {
+    lines.push("", "## Performance budget", "");
+    lines.push(
+      `- Verdict: ${perf.verdict} (${perf.routesEvaluated} routes; absolute gate ${perf.absoluteEnabled ? "on" : "off"}, regression gate ${perf.regressionEnabled ? "on" : "off"})`,
+    );
+    for (const check of perf.checks) {
+      lines.push(`- ${escapeCell(check.route)} ${check.metric} (${check.kind}): ${check.status} — ${escapeCell(check.message)}`);
+    }
+    if (perf.improvements.length > 0) lines.push(`- Improvements vs baseline: ${perf.improvements.join(", ")}`);
+    lines.push("");
+  }
   lines.push(
     "Flake rate = fails / (passes + fails) for tests that both passed and failed, else 0.",
     "Quarantine applies when flake rate is strictly greater than the threshold.",
@@ -99,6 +112,7 @@ export function renderFlakeReportJson(
   meta: ReportMeta,
   governance?: GovernanceReport,
   budget?: FlakeBudgetReport,
+  perf?: PerfBudgetReport,
 ): string {
   return `${JSON.stringify(
     {
@@ -112,6 +126,7 @@ export function renderFlakeReportJson(
       stableFailures: analysis.stableFailures.map((t) => t.testId),
       tests: analysis.tests,
       ...(budget ? { flakeBudget: budget } : {}),
+      ...(perf ? { perfBudget: perf } : {}),
       ...(governance
         ? {
             quarantineGovernance: {

@@ -71,6 +71,7 @@ export {
   escapeXmlText,
   renderFlakeJunitXml,
   renderMergedShardJunitXml,
+  renderPerfBudgetJunitXml,
   sanitizeXmlChars,
   type FlakeJunitOptions,
   type MergedShardJunitOptions,
@@ -103,3 +104,20 @@ export {
   type FailureCluster,
   type FailureClusterReport,
 } from "./cluster.js";
+export {
+  evaluatePerfBudget,
+  parsePerfBudgetPolicy,
+  parseRouteMetrics,
+  perfBudgetGateExitCode,
+  renderPerfBudgetJson,
+  renderPerfBudgetMarkdown,
+  PERF_METRICS,
+  type EvaluatePerfOptions,
+  type PerfBudgetPolicy,
+  type PerfBudgetReport,
+  type PerfCheck,
+  type PerfCheckStatus,
+  type PerfMetricName,
+  type PerfMetricValues,
+  type RouteMetrics,
+} from "./perfBudget.js";

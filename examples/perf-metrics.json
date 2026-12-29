@@ -1,0 +1,4 @@
+[
+  { "route": "/", "lcpMs": 2100, "cls": 0.04, "inpMs": 150, "ttfbMs": 420 },
+  { "route": "/checkout", "lcpMs": 2500, "cls": 0.08, "inpMs": 180, "ttfbMs": 600 }
+]
