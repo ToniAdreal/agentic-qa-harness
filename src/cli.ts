@@ -3,11 +3,19 @@ import { join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { analyzeRuns, gateExitCode } from "./flake.js";
 import { generateCases, type PageSnapshot } from "./generate.js";
-import { parsePlaywrightJsonReport } from "./playwrightJson.js";
+import { parsePlaywrightJsonReport, playwrightReportStartTime } from "./playwrightJson.js";
 import { renderFlakeReportJson, renderFlakeReportMarkdown } from "./report.js";
 import { aggregateShardReports, historicalDurations, planShards, type ShardTestInput } from "./shard.js";
 import { renderFlakeJunitXml, renderMergedShardJunitXml } from "./junit.js";
 import { buildImpactIndex, selectAffectedTests, type SourceFile } from "./impact.js";
+import {
+  clusterFailures,
+  clusterIdsByTestId,
+  renderClusterReportJson,
+  renderClusterReportMarkdown,
+  type ClusterSource,
+  type FailureClusterReport,
+} from "./cluster.js";
 import {
   evaluateFlakeBudget,
   flakeBudgetGateExitCode,
@@ -225,6 +233,119 @@ export async function runMergeCli(
   };
 }
 
+
+async function readClusterDir(dir: string, kind: "run" | "shard"): Promise<ClusterSource[]> {
+  const files = (await readdir(dir)).filter((f) => f.endsWith(".json")).sort();
+  if (files.length === 0) throw new Error(`no .json reports in ${dir}`);
+  const sources: ClusterSource[] = [];
+  for (const file of files) {
+    const parsed: unknown = JSON.parse(await readFile(join(dir, file), "utf8"));
+    const timestamp = playwrightReportStartTime(parsed);
+    sources.push({
+      id: `${kind}:${file}`,
+      kind,
+      ...(timestamp === undefined ? {} : { timestamp }),
+      results: parsePlaywrightJsonReport(parsed),
+    });
+  }
+  return sources;
+}
+
+function requiredFlagValue(argv: string[], name: string): string | undefined {
+  if (!argv.includes(name)) return undefined;
+  const value = flagValue(argv, name);
+  if (!value || value.startsWith("--")) throw new Error(`${name} requires a value argument`);
+  return value;
+}
+
+export interface ClusterCliResult {
+  exitCode: number;
+  reportMarkdownPath: string;
+  reportJsonPath: string;
+  totalFailures: number;
+  totalClusters: number;
+  /** Cluster ids largest-first, matching the report order. */
+  clusterIds: string[];
+  junitPath?: string;
+  report: FailureClusterReport;
+}
+
+/**
+ * cluster [--runs-dir <dir>] [--shards-dir <dir>] [--out <dir>]
+ *         [--quarantine t1,t2] [--threshold 0.1] [--suite name]
+ *         [--junit junit.xml]
+ *
+ * Groups failures from repeated runs and/or per-shard Playwright JSON
+ * reports by normalized error signature. With --runs-dir the flake
+ * quarantine set is computed from those runs and unioned with any
+ * explicit --quarantine list, so each cluster names its overlap.
+ * Clustering is a report, not a gate: exit code is 0 even when
+ * clusters exist (the flake/merge gates own pass/fail). --junit
+ * emits the flake verdict export for runs-only input and the
+ * per-shard export for shards-only input, both carrying clusterId
+ * properties on failing testcases; combining both dirs with --junit
+ * is ambiguous and rejected by name.
+ */
+export async function runClusterCli(argv: string[]): Promise<ClusterCliResult> {
+  const runsDir = requiredFlagValue(argv, "--runs-dir");
+  const shardsDir = requiredFlagValue(argv, "--shards-dir");
+  if (!runsDir && !shardsDir) {
+    throw new Error("cluster requires --runs-dir <dir> and/or --shards-dir <dir of Playwright JSON reports>");
+  }
+  const junit = junitPath(argv);
+  if (junit && runsDir && shardsDir) {
+    throw new Error("--junit with both --runs-dir and --shards-dir is ambiguous; run cluster once per input shape");
+  }
+  const runSources = runsDir ? await readClusterDir(runsDir, "run") : [];
+  const shardSources = shardsDir ? await readClusterDir(shardsDir, "shard") : [];
+
+  const quarantined = new Set<string>();
+  const quarantineRaw = requiredFlagValue(argv, "--quarantine");
+  if (quarantineRaw) {
+    for (const testId of quarantineRaw.split(",").map((s) => s.trim()).filter(Boolean)) quarantined.add(testId);
+  }
+  let analysis;
+  if (runSources.length > 0) {
+    const thresholdRaw = flagValue(argv, "--threshold");
+    analysis = analyzeRuns(
+      runSources.map((s) => s.results),
+      { threshold: thresholdRaw === undefined ? 0.1 : Number(thresholdRaw) },
+    );
+    for (const test of analysis.quarantined) quarantined.add(test.testId);
+  }
+
+  const report = clusterFailures([...runSources, ...shardSources], { quarantinedTestIds: quarantined });
+  const meta = { suite: flagValue(argv, "--suite") ?? "agentic-qa-harness", generatedAt: new Date().toISOString() };
+  const outDir = flagValue(argv, "--out") ?? "reports";
+  await mkdir(outDir, { recursive: true });
+  const reportMarkdownPath = join(outDir, "cluster-report.md");
+  const reportJsonPath = join(outDir, "cluster-report.json");
+  await writeFile(reportMarkdownPath, renderClusterReportMarkdown(report, meta));
+  await writeFile(reportJsonPath, renderClusterReportJson(report, meta));
+  if (junit && analysis) {
+    await writeTextOut(junit, renderFlakeJunitXml(analysis, meta, undefined, { clusterIdsByTestId: clusterIdsByTestId(report) }));
+  } else if (junit) {
+    const clusterIdByOccurrence: Record<string, string> = {};
+    for (const cluster of report.clusters) {
+      for (const occurrence of cluster.occurrences) {
+        clusterIdByOccurrence[`${occurrence.sourceIndex}:${occurrence.testId}`] = cluster.id;
+      }
+    }
+    const merged = aggregateShardReports(shardSources.map((s) => s.results));
+    await writeTextOut(junit, renderMergedShardJunitXml(merged, meta, { clusterIdByOccurrence }));
+  }
+  return {
+    exitCode: 0,
+    reportMarkdownPath,
+    reportJsonPath,
+    totalFailures: report.totalFailures,
+    totalClusters: report.totalClusters,
+    clusterIds: report.clusters.map((c) => c.id),
+    ...(junit ? { junitPath: junit } : {}),
+    report,
+  };
+}
+
 const IMPACT_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"];
 const IMPACT_SKIP_DIRS = new Set(["node_modules", "dist", ".git", "reports", "test-results"]);
 
@@ -294,12 +415,24 @@ export async function main(argv: string[]): Promise<number> {
     }
     return result.exitCode;
   }
+  if (command === "cluster") {
+    const result = await runClusterCli(rest);
+    console.log(`cluster report: ${result.reportMarkdownPath}`);
+    console.log(`failures: ${result.totalFailures} in ${result.totalClusters} clusters`);
+    for (const cluster of result.report.clusters) {
+      console.log(
+        `  ${cluster.id} size=${cluster.size} tests=${cluster.affectedTestIds.join(",")} first-seen=${cluster.firstSeen.sourceId}`,
+      );
+    }
+    if (result.junitPath) console.log(`junit report: ${result.junitPath}`);
+    return result.exitCode;
+  }
   if (command === "impact") {
     const result = await runImpactCli(rest);
     console.log(`impact selection: ${result.outPath} mode=${result.mode} selected=${result.selected.length}`);
     return result.exitCode;
   }
-  console.error("usage: cli.js <flake|generate|shard|merge|impact> [options]");
+  console.error("usage: cli.js <flake|generate|shard|merge|impact|cluster> [options]");
   return 2;
 }
 

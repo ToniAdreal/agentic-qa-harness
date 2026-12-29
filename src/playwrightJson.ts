@@ -12,11 +12,23 @@ import type { TestRunResult, TestStatus } from "./flake.js";
  *   parser correct for externally produced reports too.)
  * - Status mapping: passed -> passed; failed / timedOut / interrupted
  *   -> failed; skipped -> skipped. Anything else is a parse error.
+ * - A failed result keeps its error text (result.error, falling back
+ *   to result.errors[0]; message preferred, stack appended when it
+ *   adds frames) so failure clustering can group by signature. A
+ *   failure with no error object stays error-less on purpose: the
+ *   clusterer names it "(no error message: missing)" rather than
+ *   inventing text here.
  */
 
+interface PwError {
+  message?: string;
+  stack?: string;
+}
 interface PwResult {
   status?: string;
   duration?: number;
+  error?: PwError;
+  errors?: PwError[];
 }
 interface PwTest {
   results?: PwResult[];
@@ -48,6 +60,30 @@ function mapStatus(status: string | undefined): TestStatus {
   }
 }
 
+function errorText(result: PwResult): string | undefined {
+  const error = result.error ?? result.errors?.[0];
+  if (!error) return undefined;
+  const message = typeof error.message === "string" ? error.message : undefined;
+  const stack = typeof error.stack === "string" ? error.stack : undefined;
+  if (message && stack) {
+    // Playwright stacks repeat the message header on line one; keep
+    // the frames, drop the duplicate header.
+    const stackLines = stack.split(/\r?\n/);
+    const rest = message.includes((stackLines[0] ?? "").trim()) ? stackLines.slice(1) : stackLines;
+    return rest.length > 0 ? `${message}\n${rest.join("\n")}` : message;
+  }
+  return message ?? stack;
+}
+
+/** stats.startTime of a Playwright JSON report, when present and valid. */
+export function playwrightReportStartTime(report: unknown): string | undefined {
+  if (!report || typeof report !== "object") return undefined;
+  const stats = (report as { stats?: { startTime?: unknown } }).stats;
+  const startTime = stats?.startTime;
+  if (typeof startTime !== "string" || Number.isNaN(Date.parse(startTime))) return undefined;
+  return new Date(startTime).toISOString();
+}
+
 export function parsePlaywrightJsonReport(report: unknown): TestRunResult[] {
   if (!report || typeof report !== "object") throw new Error("Playwright report is not an object");
   const suites = (report as { suites?: unknown }).suites;
@@ -63,6 +99,10 @@ export function parsePlaywrightJsonReport(report: unknown): TestRunResult[] {
         const last = attempts[attempts.length - 1] as PwResult;
         const result: TestRunResult = { testId, title, status: mapStatus(last.status) };
         if (typeof last.duration === "number") result.durationMs = last.duration;
+        if (result.status === "failed") {
+          const error = errorText(last);
+          if (error !== undefined) result.error = error;
+        }
         results.push(result);
       }
     }

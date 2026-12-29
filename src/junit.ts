@@ -27,6 +27,8 @@ import type { MergedShardReport } from "./shard.js";
  *   verdict does not fail on it alone; use the flake export for the
  *   gate-aligned view.
  *
+ * When failure-clustering data is provided, failing testcases also
+ * carry a `clusterId` property naming their normalized-error cluster.
  * Flake and quarantine state is preserved as named <property> entries
  * rather than being squeezed into pass/fail. All text is sanitized to
  * XML 1.0 legal characters and escaped; control characters from test
@@ -34,6 +36,14 @@ import type { MergedShardReport } from "./shard.js";
  */
 
 export interface FlakeJunitOptions {
+  /**
+   * Failure-cluster ids per testId (from clusterIdsByTestId in
+   * src/cluster.ts). A test that failed in several clusters lists
+   * them comma-joined in report order. Emitted as a `clusterId`
+   * testcase property on tests with at least one failure, so CI
+   * consumers can group failing testcases by root-cause signature.
+   */
+  clusterIdsByTestId?: Readonly<Record<string, string | readonly string[]>>;
   /**
    * Total observed duration per testId across the analyzed runs, in
    * milliseconds. When provided, testcase/suite/root `time` attributes
@@ -176,7 +186,29 @@ function renderDocument(rootName: string, suites: JunitSuite[]): string {
   ].join("\n");
 }
 
-function flakeCase(test: TestFlakeStats, suite: string, threshold: number, timeMs?: number): JunitCase {
+function checkedClusterIds(
+  map: Readonly<Record<string, string | readonly string[]>> | undefined,
+  label: string,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  if (map === undefined) return out;
+  for (const [key, value] of Object.entries(map)) {
+    const ids = typeof value === "string" ? [value] : value;
+    if (!Array.isArray(ids) || ids.length === 0 || ids.some((id) => typeof id !== "string" || id.length === 0)) {
+      throw new Error(`invalid ${label} for ${key} (expected non-empty cluster id strings)`);
+    }
+    out.set(key, ids.join(","));
+  }
+  return out;
+}
+
+function flakeCase(
+  test: TestFlakeStats,
+  suite: string,
+  threshold: number,
+  timeMs?: number,
+  clusterId?: string,
+): JunitCase {
   const properties: [string, string][] = [
     ["testId", test.testId],
     ["verdict", test.verdict],
@@ -187,6 +219,7 @@ function flakeCase(test: TestFlakeStats, suite: string, threshold: number, timeM
     ["skips", String(test.skips)],
     ["transitions", String(test.transitions)],
   ];
+  if (clusterId !== undefined && test.fails > 0) properties.push(["clusterId", clusterId]);
   const base: JunitCase = {
     classname: suite,
     name: test.title || test.testId,
@@ -246,17 +279,39 @@ export function renderFlakeJunitXml(
       ["quarantineGovernanceExpired", String(governance.expired.length)],
     );
   }
+  const clusterIds = checkedClusterIds(options.clusterIdsByTestId, "clusterIdsByTestId");
   const cases = analysis.tests.map((test) =>
-    flakeCase(test, suite, analysis.threshold, durations === undefined ? undefined : durations[test.testId] ?? 0),
+    flakeCase(
+      test,
+      suite,
+      analysis.threshold,
+      durations === undefined ? undefined : durations[test.testId] ?? 0,
+      clusterIds.get(test.testId),
+    ),
   );
   return renderDocument(suite, [{ name: suite, timestamp, properties: suiteProperties, cases }]);
 }
 
-export function renderMergedShardJunitXml(merged: MergedShardReport, meta: ReportMeta): string {
+export interface MergedShardJunitOptions {
+  /**
+   * Failure-cluster id per failing occurrence, keyed
+   * `"<shardIndex>:<testId>"` (the same test can fail differently in
+   * different shards). Emitted as a `clusterId` testcase property on
+   * failing testcases only.
+   */
+  clusterIdByOccurrence?: Readonly<Record<string, string>>;
+}
+
+export function renderMergedShardJunitXml(
+  merged: MergedShardReport,
+  meta: ReportMeta,
+  options: MergedShardJunitOptions = {},
+): string {
   const { suite, timestamp } = checkedMeta(meta);
   if (!merged || !Array.isArray(merged.shards) || !Array.isArray(merged.results)) {
     throw new Error("renderMergedShardJunitXml requires a merged shard report");
   }
+  const clusterIds = checkedClusterIds(options.clusterIdByOccurrence, "clusterIdByOccurrence");
   const conflictIds = new Set(merged.conflicts.map((c) => c.testId));
   const flakyIds = new Set(merged.flakyTestIds);
   const stableIds = new Set(merged.stableFailureTestIds);
@@ -272,6 +327,8 @@ export function renderMergedShardJunitXml(merged: MergedShardReport, meta: Repor
         if (conflictIds.has(result.testId)) properties.push(["crossShardConflict", "true"]);
         if (flakyIds.has(result.testId)) properties.push(["crossShardFlake", "true"]);
         if (stableIds.has(result.testId)) properties.push(["stableFailure", "true"]);
+        const clusterId = clusterIds.get(`${result.shardIndex}:${result.testId}`);
+        if (clusterId !== undefined && result.status === "failed") properties.push(["clusterId", clusterId]);
         const hasDuration =
           typeof result.durationMs === "number" && Number.isFinite(result.durationMs) && result.durationMs >= 0;
         const base: JunitCase = {

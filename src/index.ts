@@ -22,7 +22,7 @@ export {
   type SnapshotElement,
   type ValidationResult,
 } from "./generate.js";
-export { parsePlaywrightJsonReport } from "./playwrightJson.js";
+export { parsePlaywrightJsonReport, playwrightReportStartTime } from "./playwrightJson.js";
 export { renderFlakeReportJson, renderFlakeReportMarkdown, type ReportMeta } from "./report.js";
 export { snapshotFromAriaTree, type AriaNode } from "./snapshot.js";
 export {
@@ -73,6 +73,7 @@ export {
   renderMergedShardJunitXml,
   sanitizeXmlChars,
   type FlakeJunitOptions,
+  type MergedShardJunitOptions,
 } from "./junit.js";
 export {
   evaluateFlakeBudget,
@@ -83,3 +84,22 @@ export {
   type FlakeBudgetPolicy,
   type FlakeBudgetReport,
 } from "./flakeBudget.js";
+export {
+  clusterFailures,
+  clusterIdForSkeleton,
+  clusterIdsByTestId,
+  normalizeErrorSignature,
+  renderClusterReportJson,
+  renderClusterReportMarkdown,
+  type ClusterOccurrence,
+  type ClusterOptions,
+  type ClusterReportMeta,
+  type ClusterSeenAt,
+  type ClusterSource,
+  type ClusterSourceKind,
+  type ClusterSourceSummary,
+  type EmptyErrorKind,
+  type ErrorSignature,
+  type FailureCluster,
+  type FailureClusterReport,
+} from "./cluster.js";

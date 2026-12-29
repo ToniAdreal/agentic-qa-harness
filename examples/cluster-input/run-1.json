@@ -1,0 +1,84 @@
+{
+  "stats": {
+    "startTime": "2026-12-27T09:00:00.000Z"
+  },
+  "suites": [
+    {
+      "title": "checkout.spec.ts",
+      "specs": [
+        {
+          "id": "checkout-flow",
+          "title": "checkout, capture, refund",
+          "file": "e2e/checkout.spec.ts",
+          "line": 10,
+          "tests": [
+            {
+              "results": [
+                {
+                  "status": "passed",
+                  "duration": 1200
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "refund-flow",
+          "title": "refund from orders page",
+          "file": "e2e/checkout.spec.ts",
+          "line": 10,
+          "tests": [
+            {
+              "results": [
+                {
+                  "status": "failed",
+                  "duration": 1200,
+                  "error": {
+                    "message": "TimeoutError: locator.click: Timeout 30000ms exceeded at http://localhost:3100/orders (2026-12-27T09:00:05.000Z) request 550e8400-e29b-41d4-a716-446655440000 in /home/ci/work/e2e/checkout.spec.ts:42:7",
+                    "stack": "TimeoutError: locator.click\n    at checkout (/home/ci/work/e2e/checkout.spec.ts:42:7)"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "broken-refund",
+          "title": "refund button",
+          "file": "e2e/checkout.spec.ts",
+          "line": 10,
+          "tests": [
+            {
+              "results": [
+                {
+                  "status": "failed",
+                  "duration": 1200,
+                  "error": {
+                    "message": "Error: expect(received).toBe(expected) Expected: 200 Received: 404",
+                    "stack": "Error: expect(received).toBe(expected)\n    at refund (e2e/checkout.spec.ts:12:3)"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "silent-failure",
+          "title": "webhook ack",
+          "file": "e2e/checkout.spec.ts",
+          "line": 10,
+          "tests": [
+            {
+              "results": [
+                {
+                  "status": "failed",
+                  "duration": 1200
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

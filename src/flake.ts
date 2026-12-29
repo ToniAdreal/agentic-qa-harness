@@ -23,6 +23,10 @@ export interface TestRunResult {
   title: string;
   status: TestStatus;
   durationMs?: number;
+  /** Raw error message/stack for a failed result, when the reporter
+   *  captured one. Failure clustering (src/cluster.ts) normalizes it;
+   *  absent means the failure carried no message. */
+  error?: string;
 }
 
 export type FlakeVerdict = "stable-pass" | "stable-fail" | "flaky" | "insufficient-data";
