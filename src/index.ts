@@ -121,3 +121,23 @@ export {
   type PerfMetricValues,
   type RouteMetrics,
 } from "./perfBudget.js";
+export {
+  accessibilityGateExitCode,
+  evaluateAccessibilityGate,
+  parseAccessibilityPolicy,
+  parseAxeAudit,
+  parseRouteAudits,
+  renderAccessibilityJson,
+  renderAccessibilityMarkdown,
+  A11Y_IMPACTS,
+  type A11yAllowlistEntry,
+  type A11yDisposition,
+  type A11yImpact,
+  type A11yViolation,
+  type A11yViolationFinding,
+  type AccessibilityPolicy,
+  type AccessibilityReport,
+  type EvaluateAccessibilityOptions,
+  type RouteAudit,
+  type WcagLevel,
+} from "./accessibility.js";

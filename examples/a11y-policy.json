@@ -1,0 +1,4 @@
+{
+  "targetLevel": "AA",
+  "maxInstancesByImpact": { "critical": 0, "serious": 0 }
+}

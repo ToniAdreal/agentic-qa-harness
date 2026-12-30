@@ -33,6 +33,16 @@ import {
   type PerfBudgetReport,
   type RouteMetrics,
 } from "./perfBudget.js";
+import {
+  accessibilityGateExitCode,
+  evaluateAccessibilityGate,
+  parseAccessibilityPolicy,
+  parseRouteAudits,
+  renderAccessibilityJson,
+  renderAccessibilityMarkdown,
+  type AccessibilityReport,
+  type RouteAudit,
+} from "./accessibility.js";
 
 function flagValue(argv: string[], name: string): string | undefined {
   const index = argv.indexOf(name);
@@ -233,6 +243,70 @@ export async function runPerfCli(argv: string[]): Promise<PerfCliResult> {
     reportJsonPath,
     ...(junit ? { junitPath: junit } : {}),
     perfBudget: perf,
+  };
+}
+
+
+/**
+ * --a11y-audits <audits.json> --a11y-policy <policy.json|inline>
+ * [--a11y-baseline <baseline.json>]: all-or-named-error, same shape
+ * as the perf flags. Allowlist expiry is judged at CLI run time.
+ */
+async function accessibilityFromFlags(argv: string[]): Promise<AccessibilityReport | undefined> {
+  const hasAny = ["--a11y-audits", "--a11y-policy", "--a11y-baseline"].some((f) => argv.includes(f));
+  if (!hasAny) return undefined;
+  if (!argv.includes("--a11y-audits") || !argv.includes("--a11y-policy")) {
+    throw new Error("--a11y-audits and --a11y-policy must be supplied together");
+  }
+  const audits = parseRouteAudits(
+    await readJsonFlagFile(argv, "--a11y-audits", "audits.json path or inline JSON array"),
+    "a11y audits",
+  );
+  const policy = parseAccessibilityPolicy(
+    await readJsonFlagFile(argv, "--a11y-policy", "policy.json path or inline JSON"),
+  );
+  const baseline: RouteAudit[] | undefined = argv.includes("--a11y-baseline")
+    ? parseRouteAudits(
+        await readJsonFlagFile(argv, "--a11y-baseline", "baseline.json path or inline JSON array"),
+        "a11y baseline",
+      )
+    : undefined;
+  return evaluateAccessibilityGate(audits, policy, {
+    now: new Date().toISOString(),
+    ...(baseline ? { baseline } : {}),
+  });
+}
+
+export interface AccessibilityCliResult {
+  exitCode: number;
+  reportMarkdownPath: string;
+  reportJsonPath: string;
+  accessibility: AccessibilityReport;
+}
+
+/**
+ * a11y --a11y-audits <audits.json> --a11y-policy <policy>
+ *      [--a11y-baseline <baseline.json>] [--out <dir>]
+ *      [--suite name] [--no-gate]
+ *
+ * Standalone WCAG audit gate over caller-recorded per-route results
+ * (axe-core via parseAxeAudit, or the audit JSON shape directly).
+ */
+export async function runAccessibilityCli(argv: string[]): Promise<AccessibilityCliResult> {
+  const accessibility = await accessibilityFromFlags(argv);
+  if (!accessibility) throw new Error("a11y requires --a11y-audits <audits.json> and --a11y-policy <policy>");
+  const meta = { suite: flagValue(argv, "--suite") ?? "agentic-qa-harness", generatedAt: new Date().toISOString() };
+  const outDir = flagValue(argv, "--out") ?? "reports";
+  await mkdir(outDir, { recursive: true });
+  const reportMarkdownPath = join(outDir, "a11y-report.md");
+  const reportJsonPath = join(outDir, "a11y-report.json");
+  await writeFile(reportMarkdownPath, renderAccessibilityMarkdown(accessibility, meta));
+  await writeFile(reportJsonPath, renderAccessibilityJson(accessibility, meta));
+  return {
+    exitCode: argv.includes("--no-gate") ? 0 : accessibilityGateExitCode(accessibility),
+    reportMarkdownPath,
+    reportJsonPath,
+    accessibility,
   };
 }
 
@@ -512,6 +586,16 @@ export async function main(argv: string[]): Promise<number> {
     if (result.junitPath) console.log(`junit report: ${result.junitPath}`);
     return result.exitCode;
   }
+  if (command === "a11y") {
+    const result = await runAccessibilityCli(rest);
+    console.log(`a11y report: ${result.reportMarkdownPath}`);
+    console.log(`accessibility gate: ${result.accessibility.verdict}`);
+    for (const reason of result.accessibility.reasons) console.log(`  ${reason}`);
+    if (result.accessibility.incomplete.length > 0) {
+      console.log(`incomplete, needs manual review: ${result.accessibility.incomplete.join(", ")}`);
+    }
+    return result.exitCode;
+  }
   if (command === "generate") {
     const result = await runGenerateCli(rest);
     console.log(`candidates accepted: ${result.accepted}, rejected: ${result.rejected}`);
@@ -550,7 +634,7 @@ export async function main(argv: string[]): Promise<number> {
     console.log(`impact selection: ${result.outPath} mode=${result.mode} selected=${result.selected.length}`);
     return result.exitCode;
   }
-  console.error("usage: cli.js <flake|perf|generate|shard|merge|impact|cluster> [options]");
+  console.error("usage: cli.js <flake|perf|a11y|generate|shard|merge|impact|cluster> [options]");
   return 2;
 }
 

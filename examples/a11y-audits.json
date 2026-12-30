@@ -1,0 +1,18 @@
+[
+  {
+    "route": "/",
+    "violations": [
+      { "ruleId": "landmark-one-main", "level": "best-practice", "impact": "moderate", "nodes": ["body"] }
+    ],
+    "incomplete": [
+      { "ruleId": "color-contrast", "level": "AA", "impact": "serious", "nodes": [".hero-headline"], "wcagCriteria": ["1.4.3"] }
+    ]
+  },
+  {
+    "route": "/checkout",
+    "violations": [
+      { "ruleId": "color-contrast", "level": "AA", "impact": "serious", "nodes": [".price", ".total"], "wcagCriteria": ["1.4.3"] },
+      { "ruleId": "label", "level": "A", "impact": "critical", "nodes": ["#card-number"], "wcagCriteria": ["4.1.2"] }
+    ]
+  }
+]

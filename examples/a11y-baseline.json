@@ -1,0 +1,8 @@
+[
+  {
+    "route": "/checkout",
+    "violations": [
+      { "ruleId": "color-contrast", "level": "AA", "impact": "serious", "nodes": [".price"] }
+    ]
+  }
+]
