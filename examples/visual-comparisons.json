@@ -1,0 +1,6 @@
+[
+  { "name": "home/desktop", "route": "/", "viewport": "1440x900", "width": 1440, "height": 900, "diffPixels": 648, "maskedPixels": 50000 },
+  { "name": "checkout/desktop", "route": "/checkout", "viewport": "1440x900", "width": 1440, "height": 900, "diffPixels": 25920 },
+  { "name": "checkout/mobile", "route": "/checkout", "viewport": "390x844", "width": 390, "height": 844, "diffPixels": 329 },
+  { "name": "promo/desktop", "route": "/promo", "viewport": "1440x900", "width": 1440, "height": 900, "diffPixels": 0, "baselinePresent": false }
+]

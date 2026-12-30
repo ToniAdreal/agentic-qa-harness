@@ -1,0 +1,5 @@
+[
+  { "name": "home/desktop", "width": 1440, "height": 900, "diffPixels": 648 },
+  { "name": "checkout/desktop", "width": 1440, "height": 900, "diffPixels": 1296 },
+  { "name": "checkout/mobile", "width": 390, "height": 844, "diffPixels": 100 }
+]

@@ -43,6 +43,16 @@ import {
   type AccessibilityReport,
   type RouteAudit,
 } from "./accessibility.js";
+import {
+  evaluateVisualRegression,
+  parseSnapshotComparisons,
+  parseVisualRegressionPolicy,
+  renderVisualRegressionJson,
+  renderVisualRegressionMarkdown,
+  visualRegressionGateExitCode,
+  type SnapshotComparison,
+  type VisualRegressionReport,
+} from "./visualRegression.js";
 
 function flagValue(argv: string[], name: string): string | undefined {
   const index = argv.indexOf(name);
@@ -307,6 +317,70 @@ export async function runAccessibilityCli(argv: string[]): Promise<Accessibility
     reportMarkdownPath,
     reportJsonPath,
     accessibility,
+  };
+}
+
+/**
+ * --visual-comparisons <comparisons.json> --visual-policy <policy.json|inline>
+ * [--visual-previous <previous.json>]: all-or-named-error, same shape
+ * as the perf/a11y flags. Allowlist expiry is judged at CLI run time.
+ */
+async function visualFromFlags(argv: string[]): Promise<VisualRegressionReport | undefined> {
+  const hasAny = ["--visual-comparisons", "--visual-policy", "--visual-previous"].some((f) => argv.includes(f));
+  if (!hasAny) return undefined;
+  if (!argv.includes("--visual-comparisons") || !argv.includes("--visual-policy")) {
+    throw new Error("--visual-comparisons and --visual-policy must be supplied together");
+  }
+  const comparisons = parseSnapshotComparisons(
+    await readJsonFlagFile(argv, "--visual-comparisons", "comparisons.json path or inline JSON array"),
+    "visual comparisons",
+  );
+  const policy = parseVisualRegressionPolicy(
+    await readJsonFlagFile(argv, "--visual-policy", "policy.json path or inline JSON"),
+  );
+  const previous: SnapshotComparison[] | undefined = argv.includes("--visual-previous")
+    ? parseSnapshotComparisons(
+        await readJsonFlagFile(argv, "--visual-previous", "previous.json path or inline JSON array"),
+        "visual previous",
+      )
+    : undefined;
+  return evaluateVisualRegression(comparisons, policy, {
+    now: new Date().toISOString(),
+    ...(previous ? { previous } : {}),
+  });
+}
+
+export interface VisualCliResult {
+  exitCode: number;
+  reportMarkdownPath: string;
+  reportJsonPath: string;
+  visual: VisualRegressionReport;
+}
+
+/**
+ * visual --visual-comparisons <comparisons.json> --visual-policy <policy>
+ *        [--visual-previous <previous.json>] [--out <dir>]
+ *        [--suite name] [--no-gate]
+ *
+ * Standalone visual regression gate over caller-recorded screenshot
+ * comparisons (Playwright/pixelmatch diff counts, or compareRgbaPixels
+ * over decoded buffers).
+ */
+export async function runVisualCli(argv: string[]): Promise<VisualCliResult> {
+  const visual = await visualFromFlags(argv);
+  if (!visual) throw new Error("visual requires --visual-comparisons <comparisons.json> and --visual-policy <policy>");
+  const meta = { suite: flagValue(argv, "--suite") ?? "agentic-qa-harness", generatedAt: new Date().toISOString() };
+  const outDir = flagValue(argv, "--out") ?? "reports";
+  await mkdir(outDir, { recursive: true });
+  const reportMarkdownPath = join(outDir, "visual-report.md");
+  const reportJsonPath = join(outDir, "visual-report.json");
+  await writeFile(reportMarkdownPath, renderVisualRegressionMarkdown(visual, meta));
+  await writeFile(reportJsonPath, renderVisualRegressionJson(visual, meta));
+  return {
+    exitCode: argv.includes("--no-gate") ? 0 : visualRegressionGateExitCode(visual),
+    reportMarkdownPath,
+    reportJsonPath,
+    visual,
   };
 }
 
@@ -596,6 +670,16 @@ export async function main(argv: string[]): Promise<number> {
     }
     return result.exitCode;
   }
+  if (command === "visual") {
+    const result = await runVisualCli(rest);
+    console.log(`visual report: ${result.reportMarkdownPath}`);
+    console.log(`visual regression gate: ${result.visual.verdict}`);
+    for (const reason of result.visual.reasons) console.log(`  ${reason}`);
+    if (result.visual.allowlisted.length > 0) {
+      console.log(`allowlisted: ${result.visual.allowlisted.join(", ")}`);
+    }
+    return result.exitCode;
+  }
   if (command === "generate") {
     const result = await runGenerateCli(rest);
     console.log(`candidates accepted: ${result.accepted}, rejected: ${result.rejected}`);
@@ -634,7 +718,7 @@ export async function main(argv: string[]): Promise<number> {
     console.log(`impact selection: ${result.outPath} mode=${result.mode} selected=${result.selected.length}`);
     return result.exitCode;
   }
-  console.error("usage: cli.js <flake|perf|a11y|generate|shard|merge|impact|cluster> [options]");
+  console.error("usage: cli.js <flake|perf|a11y|visual|generate|shard|merge|impact|cluster> [options]");
   return 2;
 }
 

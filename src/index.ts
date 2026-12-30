@@ -141,3 +141,22 @@ export {
   type RouteAudit,
   type WcagLevel,
 } from "./accessibility.js";
+export {
+  compareRgbaPixels,
+  evaluateVisualRegression,
+  parseSnapshotComparisons,
+  parseVisualRegressionPolicy,
+  renderVisualRegressionJson,
+  renderVisualRegressionMarkdown,
+  visualRegressionGateExitCode,
+  type CompareRgbaOptions,
+  type EvaluateVisualOptions,
+  type RgbaDiff,
+  type SnapshotComparison,
+  type VisualAllowlistEntry,
+  type VisualFinding,
+  type VisualRegressionPolicy,
+  type VisualRegressionReport,
+  type VisualStatus,
+  type VisualThreshold,
+} from "./visualRegression.js";

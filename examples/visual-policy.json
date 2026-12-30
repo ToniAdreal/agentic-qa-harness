@@ -1,0 +1,5 @@
+{
+  "maxDiffRatio": 0.001,
+  "maxMaskedRatio": 0.2,
+  "regressionToleranceRatio": 0.0005
+}
