@@ -6,7 +6,12 @@ import { generateCases, type PageSnapshot } from "./generate.js";
 import { parsePlaywrightJsonReport, playwrightReportStartTime } from "./playwrightJson.js";
 import { renderFlakeReportJson, renderFlakeReportMarkdown } from "./report.js";
 import { aggregateShardReports, historicalDurations, planShards, type ShardTestInput } from "./shard.js";
-import { renderFlakeJunitXml, renderMergedShardJunitXml, renderPerfBudgetJunitXml } from "./junit.js";
+import {
+  renderDiffCoverageJunitXml,
+  renderFlakeJunitXml,
+  renderMergedShardJunitXml,
+  renderPerfBudgetJunitXml,
+} from "./junit.js";
 import { buildImpactIndex, selectAffectedTests, type SourceFile } from "./impact.js";
 import {
   clusterFailures,
@@ -53,6 +58,18 @@ import {
   type SnapshotComparison,
   type VisualRegressionReport,
 } from "./visualRegression.js";
+import {
+  diffCoverageGateExitCode,
+  evaluateDiffCoverage,
+  parseChangedFileCoverage,
+  parseDiffCoveragePolicy,
+  parseImpactCoverageContext,
+  renderDiffCoverageJson,
+  renderDiffCoverageMarkdown,
+  type ChangedFileCoverage,
+  type DiffCoverageReport,
+  type ImpactCoverageContext,
+} from "./diffCoverage.js";
 
 function flagValue(argv: string[], name: string): string | undefined {
   const index = argv.indexOf(name);
@@ -384,6 +401,76 @@ export async function runVisualCli(argv: string[]): Promise<VisualCliResult> {
   };
 }
 
+/**
+ * --coverage-files <files.json> --coverage-policy <policy.json|inline>
+ * [--coverage-impact <impact.json>]: all-or-named-error, same shape as
+ * the perf/a11y/visual flags. Exclusion expiry is judged at CLI run time.
+ */
+async function diffCoverageFromFlags(argv: string[]): Promise<DiffCoverageReport | undefined> {
+  const hasAny = ["--coverage-files", "--coverage-policy", "--coverage-impact"].some((f) => argv.includes(f));
+  if (!hasAny) return undefined;
+  if (!argv.includes("--coverage-files") || !argv.includes("--coverage-policy")) {
+    throw new Error("--coverage-files and --coverage-policy must be supplied together");
+  }
+  const files: ChangedFileCoverage[] = parseChangedFileCoverage(
+    await readJsonFlagFile(argv, "--coverage-files", "files.json path or inline JSON array"),
+    "coverage files",
+  );
+  const policy = parseDiffCoveragePolicy(
+    await readJsonFlagFile(argv, "--coverage-policy", "policy.json path or inline JSON"),
+  );
+  const impact: ImpactCoverageContext | undefined = argv.includes("--coverage-impact")
+    ? parseImpactCoverageContext(
+        await readJsonFlagFile(argv, "--coverage-impact", "impact.json path or inline JSON"),
+        "coverage impact",
+      )
+    : undefined;
+  return evaluateDiffCoverage(files, policy, {
+    now: new Date().toISOString(),
+    ...(impact ? { impact } : {}),
+  });
+}
+
+export interface DiffCoverageCliResult {
+  exitCode: number;
+  reportMarkdownPath: string;
+  reportJsonPath: string;
+  diffCoverage: DiffCoverageReport;
+  junitPath?: string;
+}
+
+/**
+ * coverage --coverage-files <files.json> --coverage-policy <policy>
+ *          [--coverage-impact <impact.json>] [--out <dir>]
+ *          [--suite name] [--junit <path>] [--no-gate]
+ *
+ * Standalone diff-coverage gate over caller-recorded per-file line
+ * coverage: changed lines checked against executed lines, unknown
+ * coverage named instead of assumed covered.
+ */
+export async function runDiffCoverageCli(argv: string[]): Promise<DiffCoverageCliResult> {
+  const diffCoverage = await diffCoverageFromFlags(argv);
+  if (!diffCoverage) {
+    throw new Error("coverage requires --coverage-files <files.json> and --coverage-policy <policy>");
+  }
+  const meta = { suite: flagValue(argv, "--suite") ?? "agentic-qa-harness", generatedAt: new Date().toISOString() };
+  const outDir = flagValue(argv, "--out") ?? "reports";
+  await mkdir(outDir, { recursive: true });
+  const reportMarkdownPath = join(outDir, "coverage-report.md");
+  const reportJsonPath = join(outDir, "coverage-report.json");
+  await writeFile(reportMarkdownPath, renderDiffCoverageMarkdown(diffCoverage, meta));
+  await writeFile(reportJsonPath, renderDiffCoverageJson(diffCoverage, meta));
+  const junit = junitPath(argv);
+  if (junit) await writeTextOut(junit, renderDiffCoverageJunitXml(diffCoverage, meta));
+  return {
+    exitCode: argv.includes("--no-gate") ? 0 : diffCoverageGateExitCode(diffCoverage),
+    reportMarkdownPath,
+    reportJsonPath,
+    diffCoverage,
+    ...(junit ? { junitPath: junit } : {}),
+  };
+}
+
 export async function runGenerateCli(argv: string[]): Promise<{ exitCode: number; accepted: number; rejected: number }> {
   const snapshotPath = flagValue(argv, "--snapshot");
   const outPath = flagValue(argv, "--out") ?? "reports/candidates.json";
@@ -680,6 +767,15 @@ export async function main(argv: string[]): Promise<number> {
     }
     return result.exitCode;
   }
+  if (command === "coverage") {
+    const result = await runDiffCoverageCli(rest);
+    console.log(`coverage report: ${result.reportMarkdownPath}`);
+    console.log(`diff coverage gate: ${result.diffCoverage.verdict}`);
+    for (const reason of result.diffCoverage.reasons) console.log(`  ${reason}`);
+    for (const warning of result.diffCoverage.warnings) console.log(`  warning: ${warning}`);
+    if (result.junitPath) console.log(`junit report: ${result.junitPath}`);
+    return result.exitCode;
+  }
   if (command === "generate") {
     const result = await runGenerateCli(rest);
     console.log(`candidates accepted: ${result.accepted}, rejected: ${result.rejected}`);
@@ -718,7 +814,7 @@ export async function main(argv: string[]): Promise<number> {
     console.log(`impact selection: ${result.outPath} mode=${result.mode} selected=${result.selected.length}`);
     return result.exitCode;
   }
-  console.error("usage: cli.js <flake|perf|a11y|visual|generate|shard|merge|impact|cluster> [options]");
+  console.error("usage: cli.js <flake|perf|a11y|visual|coverage|generate|shard|merge|impact|cluster> [options]");
   return 2;
 }
 

@@ -69,6 +69,7 @@ export {
 export {
   escapeXmlAttr,
   escapeXmlText,
+  renderDiffCoverageJunitXml,
   renderFlakeJunitXml,
   renderMergedShardJunitXml,
   renderPerfBudgetJunitXml,
@@ -160,3 +161,22 @@ export {
   type VisualStatus,
   type VisualThreshold,
 } from "./visualRegression.js";
+export {
+  diffCoverageGateExitCode,
+  evaluateDiffCoverage,
+  parseChangedFileCoverage,
+  parseChangedLines,
+  parseDiffCoveragePolicy,
+  parseImpactCoverageContext,
+  renderDiffCoverageJson,
+  renderDiffCoverageMarkdown,
+  type ChangedFileCoverage,
+  type DiffCoverageExclusion,
+  type DiffCoverageFinding,
+  type DiffCoveragePolicy,
+  type DiffCoverageReport,
+  type DiffCoverageStatus,
+  type EvaluateDiffCoverageOptions,
+  type ImpactCoverageContext,
+  type StaleCoverage,
+} from "./diffCoverage.js";

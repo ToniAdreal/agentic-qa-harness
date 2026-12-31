@@ -3,6 +3,7 @@ import type { GovernanceReport } from "./quarantine.js";
 import type { ReportMeta } from "./report.js";
 import type { MergedShardReport } from "./shard.js";
 import type { PerfBudgetReport } from "./perfBudget.js";
+import type { DiffCoverageReport } from "./diffCoverage.js";
 
 /**
  * JUnit XML export (Surefire-shaped subset) for CI-native test reports:
@@ -401,6 +402,98 @@ export function renderPerfBudgetJunitXml(report: PerfBudgetReport, meta: ReportM
         ["routesEvaluated", String(report.routesEvaluated)],
       ] as [string, string][],
       cases,
+    },
+  ]);
+}
+
+/**
+ * Diff-coverage JUnit export: one testcase per changed file plus one
+ * global testcase, so counts reconcile with the JSON report
+ * (tests = findings.length + 1, failures = below-floor + unknown (unless downgraded)
+ * files + the global case when it breaches or coverage is stale,
+ * skipped = exempt + excluded + downgraded-unknown files). Exempt and excluded files are
+ * <skipped> with the reason named, never silently passed; unknown
+ * coverage is a <failure> naming the lines, never a pass. Uncovered
+ * and unknown line lists ride as properties.
+ */
+export function renderDiffCoverageJunitXml(report: DiffCoverageReport, meta: ReportMeta): string {
+  const { suite, timestamp } = checkedMeta(meta);
+  if (!report || !Array.isArray(report.findings)) {
+    throw new Error("renderDiffCoverageJunitXml requires a diff coverage report with a findings array");
+  }
+  const staleFails = report.staleCoverage?.status === "stale" && report.failOnStaleCoverage;
+  const globalFailure =
+    report.filesEvaluated === 0
+      ? "no changed files evaluated; an empty change set does not pass"
+      : report.globalBreach && staleFails
+        ? `diff coverage below min and coverage may be stale: affected tests not executed: ${report.staleCoverage.missingTests.join(", ")}`
+        : report.globalBreach
+          ? `diff coverage ${report.diffCoverage === null ? "n/a" : report.diffCoverage.toFixed(4)} below min ${report.minDiffCoverage} (${report.coveredChangedLines} of ${report.executableChangedLines} executable changed lines covered)`
+          : staleFails
+            ? `coverage may be stale: affected tests did not execute for this change: ${report.staleCoverage.missingTests.join(", ")}`
+            : null;
+  const globalCase: JunitCase = {
+    classname: `${suite} diff-coverage`,
+    name: "diff coverage (global)",
+    properties: [
+      ["status", globalFailure ? "fail" : "pass"],
+      ["diffCoverage", report.diffCoverage === null ? "n/a" : report.diffCoverage.toFixed(4)],
+      ["minDiffCoverage", String(report.minDiffCoverage)],
+      ["coveredChangedLines", String(report.coveredChangedLines)],
+      ["executableChangedLines", String(report.executableChangedLines)],
+      ["unknownChangedLines", String(report.unknownChangedLines)],
+      ["staleCoverage", report.staleCoverage?.status ?? "not-provided"],
+    ],
+    ...(globalFailure
+      ? { failure: { message: globalFailure, type: "diff-coverage-global", text: globalFailure } }
+      : {}),
+  };
+  const fileCases: JunitCase[] = report.findings.map((finding) => {
+    const properties: [string, string][] = [
+      ["file", finding.file],
+      ["status", finding.status],
+      ["coverage", finding.coverage === null ? "n/a" : finding.coverage.toFixed(4)],
+      ["minFileCoverage", String(finding.minFileCoverage)],
+      ["coveredChangedLines", String(finding.coveredChangedLines.length)],
+      ["executableChangedLines", String(finding.executableChangedLines.length)],
+    ];
+    if (finding.uncoveredChangedLines.length > 0) {
+      properties.push(["uncoveredLines", finding.uncoveredChangedLines.join(",")]);
+    }
+    if (finding.unknownChangedLines.length > 0) {
+      properties.push(["unknownLines", finding.unknownChangedLines.join(",")]);
+    }
+    if (finding.exemptChangedLines.length > 0) {
+      properties.push(["exemptLines", finding.exemptChangedLines.join(",")]);
+    }
+    const base: JunitCase = {
+      classname: `${suite} diff-coverage`,
+      name: finding.file,
+      properties,
+    };
+    if (finding.status === "unknown" && !report.failOnUnknown) {
+      return { ...base, skippedMessage: `${finding.message} (downgraded by policy failOnUnknown: false)` };
+    }
+    if (finding.status === "below-floor" || finding.status === "unknown") {
+      return {
+        ...base,
+        failure: { message: finding.message, type: `diff-coverage-${finding.status}`, text: finding.message },
+      };
+    }
+    if (finding.status === "exempt-deletion" || finding.status === "exempt-non-executable" || finding.status === "excluded") {
+      return { ...base, skippedMessage: finding.message };
+    }
+    return base;
+  });
+  return renderDocument(suite, [
+    {
+      name: `${suite} diff-coverage`,
+      timestamp,
+      properties: [
+        ["diffCoverageVerdict", report.verdict],
+        ["filesEvaluated", String(report.filesEvaluated)],
+      ] as [string, string][],
+      cases: [globalCase, ...fileCases],
     },
   ]);
 }

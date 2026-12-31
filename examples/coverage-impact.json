@@ -1,0 +1,4 @@
+{
+  "affectedTests": ["checkout-flow", "money-flow", "refund-flow"],
+  "executedTests": ["checkout-flow", "money-flow"]
+}
