@@ -180,3 +180,22 @@ export {
   type ImpactCoverageContext,
   type StaleCoverage,
 } from "./diffCoverage.js";
+export {
+  evaluateMutationScore,
+  mutationScoreGateExitCode,
+  parseMutationPolicy,
+  parseMutationReport,
+  renderMutationScoreJson,
+  renderMutationScoreMarkdown,
+  MUTANT_STATUSES,
+  type EquivalentMutantAllowlistEntry,
+  type EvaluateMutationOptions,
+  type MutantRecord,
+  type MutantStatus,
+  type MutationBaseline,
+  type MutationFileFinding,
+  type MutationFileStatus,
+  type MutationScorePolicy,
+  type MutationScoreReport,
+  type SurvivedMutant,
+} from "./mutationScore.js";
